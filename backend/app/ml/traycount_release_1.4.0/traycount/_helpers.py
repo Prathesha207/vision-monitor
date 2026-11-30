@@ -170,11 +170,16 @@ def toy_cleanup(masks, conf, cls, cfg):
         conf[a] = max(conf[a], conf[b])
         alive.remove(b)
     keep = []
+    union = None                                           # fast: running union of the kept masks (same result as
     for j in sorted(alive, key=lambda k: -conf[k]):        # 2) strongest first: drop weak masks lying on kept ones
-        if keep:
+        if keep:                                           # rebuilding it from every kept mask each time - 2026-11-26)
             mj = flat(M[j:j + 1])[0]
-            if mj.sum() > 0 and float((flat(M[keep]).max(0).values * mj).sum() / mj.sum()) >= t["weak_covered_frac"]:
+            cov = union if t.get("fast", False) else flat(M[keep]).max(0).values
+            if mj.sum() > 0 and float((cov * mj).sum() / mj.sum()) >= t["weak_covered_frac"]:
                 continue
         keep.append(j)
+        if t.get("fast", False):
+            fj = flat(M[j:j + 1])[0]
+            union = fj.clone() if union is None else torch.maximum(union, fj)
     keep.sort()
     return M[keep] > 0.5, conf[keep], cls[keep]

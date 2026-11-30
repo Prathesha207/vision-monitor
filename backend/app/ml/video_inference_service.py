@@ -44,6 +44,7 @@ except ImportError:
 
 from app.ml import app_state  # shared GPU mutual-exclusion flag with training_service.py
                                # AND with camera_inference_service.py (video vs camera)
+from app.ml.ml_result_utils import accumulate_id_events
 from app.core.logger import setup_logger
 
 logger = setup_logger("video-inference")
@@ -189,6 +190,7 @@ class VideoInferenceService:
                 "other_ids": [],
                 "reasons": [],
                 "thumbnails": [],   # accumulates across the whole session (one-shot events)
+                "id_events": [],
                 "detections": []
             },
             "stop_event": asyncio.Event(),
@@ -336,6 +338,7 @@ class VideoInferenceService:
             "other_ids": [],
             "reasons": [],
             "thumbnails": [],
+            "id_events": [],
             "detections": [],
         })
 
@@ -732,6 +735,15 @@ class VideoInferenceService:
                                 if int(fid) not in raw_thumbs:
                                     raw_thumbs[int(fid)] = m_img
 
+                    # Extract and accumulate traycount 1.3.1+/1.4.0 ID events (new, back, missing, swapped, rematched, sudden_jump)
+                    id_events = session["stats"].setdefault("id_events", [])
+                    accumulate_id_events(
+                        id_events,
+                        result.get("id_events"),
+                        int(result.get("frame_index", frame_idx)),
+                        raw_thumbs,
+                    )
+
                     # 2. Map toys to detections with computed bounding boxes for frontend
                     detections = []
                     toys = result.get("toys", [])
@@ -875,6 +887,7 @@ class VideoInferenceService:
                         "excess_count":           excess_count,
                         "other_ids":              other_ids,
                         "mask_anomalies":          mask_anomalies,
+                        "id_events":               list(id_events),
                         "reasons":                reasons,
                         "detections":             detections,
                         "is_anomaly_frame":       is_anomaly_frame,

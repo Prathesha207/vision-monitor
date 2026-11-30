@@ -34,6 +34,7 @@ except ImportError:
     TrayCounter = None
 
 from app.ml import app_state  # shared GPU mutual-exclusion flag (video vs camera vs training)
+from app.ml.ml_result_utils import accumulate_id_events
 try:
     import torch
 except ImportError:
@@ -177,6 +178,7 @@ def _get_or_create_session(session_id: str, expected_duck_count: int,
             "inference_claimed": True,
             "inference_lock": threading.Lock(),
             "thumbnails": [],
+            "id_events": [],
         }
         _sessions[session_id] = session
         return session
@@ -300,6 +302,15 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
             for fid in m.get("ids", []):
                 if int(fid) not in raw_thumbs:
                     raw_thumbs[int(fid)] = m_img
+
+    # Extract and accumulate traycount 1.3.1+/1.4.0 ID events (new, back, missing, swapped, rematched, sudden_jump)
+    id_events = session.setdefault("id_events", [])
+    accumulate_id_events(
+        id_events,
+        result.get("id_events"),
+        int(result.get("frame_index", session["frames_processed"])),
+        raw_thumbs,
+    )
 
     # 2. Map toys to detections with computed bounding boxes for frontend
     detections = []
@@ -427,6 +438,7 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
         "excess_count":            excess_count,
         "other_ids":               other_ids,
         "mask_anomalies":          mask_anomalies,
+        "id_events":               list(id_events),
         "reasons":                 reasons,
         "detections":              detections,
         "thumbnails":              session["thumbnails"],

@@ -77,6 +77,15 @@ export interface LogEntry {
   level: 'info' | 'success' | 'warn' | 'error' | 'anomaly';
 }
 
+export type IdEventType = 'new' | 'back' | 'missing' | 'swapped' | 'rematched' | 'sudden_jump';
+
+export interface IdEvent {
+  frame_index: number;
+  type: IdEventType | string;
+  ids: number[];
+  thumbnails?: Record<string, string>;
+}
+
 export interface DetectionMetrics {
   fps: number;
   inferenceTimeMs: number;

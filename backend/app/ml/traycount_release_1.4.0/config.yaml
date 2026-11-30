@@ -2,7 +2,7 @@
 # Values copied from the project config (configs/autolabel_v2.yaml, 2026-11-18); comments kept.
 
 weights:                           # the 4 model files (relative to this config file)
-  toy_model: weights/best_seg_v4_ep20.pt     # ducks / non-ducks / tray segmentation (YOLO11m-seg; 1.3.0: v4 trained 2026-11-24, before best_seg_v3.pt)
+  toy_model: weights/best_seg_v5_ft.pt       # 2026-11-29 v5 (1.3.1: best_seg_v4_ep20.pt) - ducks / non-ducks / tray segmentation, YOLO11m-seg. config_v5b.yaml: the same with best_seg_v5b_ft.pt
   person_model: weights/yolo11m-seg.pt       # COCO person segmentation = arms + hands in the tray
   hand_model: weights/hand_landmarker.task   # MediaPipe hand landmarker
   embed_model: weights/dinov2_vits14.safetensors   # DINOv2 ViT-S/14 (timm) - tells same-coloured toys apart
@@ -17,6 +17,8 @@ output:
   template_jpeg_quality: 90        # JPEG quality of templates / thumbnails (0-100)
   fps_window: 30                   # result 'fps' = frames processed per second over the last this many frames
   mask_anomalies:                  # ANOMALY 'false_mask' = two masks on one toy (traycount/_anomaly.py)
+    use: false                     # 1.3.1 (team request 2026-11-25): false = the mask-leak anomalies 'false_mask' and 'mask_missing'
+                                   # are never reported (mask_anomalies stays []); true = as in 1.2.0 - 1.3.0 (settings below)
     overlap_frac: 0.3              # two toy masks overlapping by >= this share of the smaller one ...
     overlap_min_s: 0.5             # ... on every frame for >= this long (2026-11-18: 0 alarms on 3 normal videos, 1 on b4be;
                                    # 8 on the team's clip duck_new_video3 where one duck had 3 overlapping masks)
@@ -87,6 +89,53 @@ runtime:
                                    # missing toy looks worse by this much; else it waits new_min_s. null = off. 0.3 tested
                                    # 2026-11-18 (b4be IDs 93.5% -> 95.0% with best_seg_v3, nothing else changed)
   mask_scale: 2                    # masks handled at 1/2 size (outlines drawn from them)
+  fast_masks: false                # 2026-11-29 OFF again (Aditya: heads in the neighbour; half-size masks: 11 % more crossings, Farhan_1790 44 -> 33 off). 2026-11-26 speed: true = the model's masks at its own size (960 px = 1/2 of a 1920 video) instead
+                                   # (everything here works at 1/mask_scale anyway). Off until counts + IDs are proven identical
+  speed:                           # 2026-11-29 speed (Spark profile: 12-45 6.2 fps, the models are fast, the work around them is not)
+    half: true                     # 2026-11-29 ON (16 videos: counts identical, IDs same or better, pauses 0-0.3 s longer). FP16 toy model (+ the person model when person_small): Spark toy 22 -> 12 ms
+    person_small: true             # ON 2026-11-29. the person model (arm check) at person_imgsz, masks at its own size, tray zone drawn at that
+    person_imgsz: 640              # size (was 1024 + full-size masks): Spark person 52 -> ~10 ms in the app
+    parallel_hands: true           # ON 2026-11-29. MediaPipe hands (CPU) runs while the GPU models run (same result; Spark 18-25 ms hidden)
+  id_recheck:                      # Fix 3 (2026-11-28, 14-41 2nd hand: pug #2 <-> cow duck #3 swapped). IDs given by LOOK ONLY after a
+    use: true                      # hand (toys moved, no tray turn) are checked again delay_s later, with the views each toy showed
+    delay_s: 4.0                   # SINCE the decision vs its look from before the hand; two toys of one kind that fit swapped
+    margin: 0.15                   # better by > margin (sum of the 2 look costs) swap IDs back. Evidence 14-41 (v4): swapped
+    min_views: 4                   # fits better by 0.159 at 3 s, 0.309 at 4 s (0 s: wrong pairing by 0.22). min_views = views
+    look_only: true                # since the decision needed per toy (view_every_s 0.5 -> ~8 in 4 s). look_only false = also IDs
+                                   # found with look + place. A new hand before delay_s cancels it. false = off (as before)
+  place_anchor:                    # Fix 6 (2026-11-29, Farhan_2026 f496: the hand moved half the toys -> look only for all, two yellow
+    use: false                     # ducks seen from other sides got each other's IDs; the right toy lay 5 px from its predicted place).
+    max_toys: 0.35                 # Toys lying within max_toys toy sizes of an ID's place predicted by the tray's turn (mutual nearest,
+    min_toys: 3                    # same kind, look cost <= reid_max_cost) keep that ID by place; the rest by look. Only when at
+    min_share: 0.3                 # least max(min_toys, min_share of the toys) lie like that. false = off (as before)
+  return_rematch:                  # Fix 4 (2026-11-29, Farhan_2026: all 19 toys off the tray, thrown back one by one -> only 8 of
+    use: true                      # 2026-11-29 on (16 videos: only Farhan_2026 changes, IDs 77.9->89.7 %). 18 got their own ID back: each was matched alone, from ~1 s of views while bouncing). The toys
+    every_s: 1.0                   # that came back (+ NEW toys while toys of their kind are missing) are matched TOGETHER every
+    views: 16                      # every_s (one best pairing) with their last `views` views since they came back, against the
+    min_views: 4                   # look each missing toy had when it went missing; IDs move when that pairing is better by >
+    margin: 0.3                    # margin (sum of look costs). Offline test 2026-11-29: 16 views -> 18 of 18 right, 8 -> 16 of 18.
+    near_toys: 2.0                 # a mask within this many toy sizes of a just-back toy that went hidden = that toy (not a missing one)
+    hold_s: 30.0                   # a toy back is settled hold_s after the last missing toy of its kind is back (until then it is
+                                   # re-matched with every toy coming back). Counts cannot change. false = off (as before)
+  back_quick:                      # Fix 5 (2026-11-29, Farhan_2026: a thrown-back toy was counted only after new_min_s = 1 s ->
+    use: true                      # 2026-11-29 on (Farhan_2026 late counts 46->35 frames, 15 videos unchanged). 46 frames late). A mask that clearly looks like a MISSING toy of its kind (look cost <= max_cost,
+    min_s: 0.3                     # no hidden toy of its kind) is that toy back after min_s already. Its ID is then
+    max_cost: 1.8                  # re-checked by return_rematch. false = off (as before)
+  hand_from_model: false           # v5 (2026-11-26): true = arms / hands from the model's own hand class (no person model); needs a
+                                   # model trained with scripts/17b_add_hands.py. false = the person model (as before)
+  part_split:                      # Fix (2026-11-29, Aditya's overlay check, b4be f303-309: the model gave ONE mask over two touching
+    use: true                      # 2026-11-29 ON (16 videos: counts + pauses identical; acted on 39 frames, b4be dark ducks f301-315). black ducks with the higher score AND each duck's own mask with a low score; the clean-up kept
+    min_conf: 0.1                  # the merged one). A strong mask holding >= 2 of the model's other toy masks (score >= min_conf,
+    inside_frac: 0.8               # each >= inside_frac inside it, each >= min_toy_frac x the median toy's size = a whole toy, not a
+    min_toy_frac: 0.4              # head, overlapping each other <= max_overlap, together covering >= cover_frac of it) is replaced
+    max_overlap: 0.2               # by them. compute_step: decided on every Nth pixel (speed). false = off (as before)
+    cover_frac: 0.7
+    compute_step: 4
+  merge_split:                     # 1.4.0 same-colour safety net: one mask covering most of 2+ toys seen on the previous frame
+    use: false                     # (each >= cover_frac of its last mask) but matching none alone (IoU < max_single_iou) = merged
+    cover_frac: 0.5                # touching toys -> split: each pixel to the toy whose last mask is nearest; pieces smaller than
+    max_single_iou: 0.6            # min_part_frac of that toy's last mask dropped. Off until tested on real videos
+    min_part_frac: 0.3
   min_toy_px: 150                  # a smaller mask is no toy (full-size pixels)
   weak_conf: 0.10                  # masks between this and model_predict_args.conf only show that a KNOWN toy is still there
   double_on_toy_frac: 0.5          # a mask lying >= this share on toys already found = a 2nd mask on them, not a toy
@@ -106,10 +155,25 @@ runtime:
   back_margin: 0.5                 # after new_min_s: a MISSING toy comes back only if it looks better than the best hidden toy by
                                    # this much (else the hidden toy, as before). b4be f514: a dropped-in white duck took the ID of a
                                    # hidden black duck (the old rule ignored the look) -> those 2 IDs swapped
+  reid_max_cost: 3.0               # 1.3.1: the runtime's own "same toy" look limit (the labels keep reid_max_cost 2.5 above).
+                                   # A toy put back in a new pose (on its side / back) is taken as a MISSING toy coming BACK, not
+                                   # NEW. 2026-11-25, 15 labelled videos (cached model outputs): only Farhan_2026 changes - counts
+                                   # 75.6 -> 97.7 %; 2.8 = 80.6 %, 3.0 = 3.3 = 97.7 %; its one really added duck stays NEW. Too high:
+                                   # a really new toy added while one is missing would be taken as that one coming back. null = 2.5
+  swap_check:                      # 1.3.1: one mask over two touching toys, then the split goes to the wrong toy -> 2 IDs swap.
+    use: true                      # When a hidden toy takes a mask again, a SEEN neighbour of its kind (within radius_toys toy sizes)
+    radius_toys: 2.0               # is checked: if the two fit each other's look better by > margin, they swap back. 2026-11-25:
+    margin: 0.3                    # fires once in Chetan b4be (f573) and once in 14-41 (f3740), both right (checked by eye); IDs
+                                   # b4be 96.6 -> 99.85 %, 14-41 95.0 -> 96.6 %, 13 other videos unchanged. false = off
+  jump:                            # 1.3.1: many toys vanish / appear at once with NO hand seen (a cut in the video, camera bumped,
+    use: true                      # view blocked) -> treated like a hand moment: pause, find the toys again; toys not found are
+    frac: 0.3                      # MISSING (not "hidden"). Fires when toys seen change by >= max(min_toys, frac x known toys)
+    min_toys: 3                    # within `frames` frames. 2026-11-25: fires only at Farhan_2026's cut (f5248, 19 -> 0) in all 15
+    frames: 3                      # labelled videos (Chetan's hand-held videos: never). false = off
   pending_gap_s: 0.5              # such a mask not seen for this long = gone (a passing 2nd mask)
   hand:                            # what starts a pause: a MediaPipe hand or an arm >= hand_person_strong_frac (as the labels), but
     mp_alone_max_arm: 0.0          # a MediaPipe hand with no arm pixels (share <= this) in the tray counts only when it is seen on
-    mp_alone_min_frames: 3         # at least this many frames within mp_alone_window_s (2026-11-12 12-45: MediaPipe takes a pink
+    mp_alone_min_frames: 5         # 2026-11-29 Fix 2: 3 -> 5 (14-41 32.6-34.5 s false 2 s pause: 3 frames of a "hand"; tested 16 videos, 3 pauses removed, all false). at least this many frames within mp_alone_window_s (2026-11-12 12-45: MediaPipe takes a pink
     mp_alone_window_s: 0.2         # toy's white wing for a hand for 1-2 frames once per tray turn -> 3 s false pauses)
     arm_alone_min_frames: 2        # an ARM without a MediaPipe hand counts only when seen (>= hand_person_strong_frac) on at least
     arm_alone_window_s: 0.2        # this many frames within this long. 2026-11-18 team clip: a resting arm's mask jumped for ONE
@@ -161,6 +225,10 @@ runtime:
     restore_frac: 0.03             # ... then tray pixels within this x sqrt(tray area) of the rest are given back (corners)
     neck_scale: 2                  # the neck cut runs at 1/this size (speed)
     min_keep: 0.6                  # if less than this share would be left: keep the model's tray as it is
+    toys_on_raw: true              # 2026-11-29 Fix 1 on. 2026-11-28: true = which toys count as ON the tray is decided on the model's own tray mask (the
+                                   # clean-up above cut the EMPTY part of a white tray -> toys there lost their outline, 14-41 f1065 /
+                                   # f3150); the hand check + drawing keep the cleaned outline. Tray test (932 frames): model tray IoU
+                                   # 0.983 vs cleaned 0.819 on 14-41. false = as 1.3.1. To test with v5 before switching on
   display:
     width: null                    # output video width in px (null = as the video)
     ref_width: 1920                # sizes below are for a 1920 px wide video (scaled for other widths)

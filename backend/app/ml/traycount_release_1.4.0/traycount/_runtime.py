@@ -1,9 +1,9 @@
 """
 traycount/_runtime.py - the decision logic of the TrayCount runtime (ducks / non-ducks on a turning tray, an ID per toy,
-pause while a hand is in the tray, missing toys after a hand). Copied unchanged from the project's scripts/21_run_v2.py
-(2026-11-18); left out: the label check, CSV / cache / video files, command line. Only additions: runtime.quick_margin
-(rule (a), off when not set), runtime.hand.arm_inside_rim_frac (arm counted only inside the tray, off when not
-set) and Track.conf (this frame's confidence, for the results only). Use it through traycount.TrayCounter.
+pause while a hand is in the tray, missing toys after a hand). Built by deploy/build_1.4.0.py from the project's
+scripts/21_run_v2.py (2026-11-30); left out: the label check, CSV / cache / video files, command line. Package-only additions:
+Track.conf (this frame's confidence, for the results only) and runtime.hand.arm_inside_rim_frac (arm counted only inside
+the tray, off when not set). Use it through traycount.TrayCounter.
 """
 import json, os, sys
 from collections import Counter, deque
@@ -22,14 +22,15 @@ class Det:
     """box (x0, y0, x1, y1) and mask crop m at 1/mask_scale size; poly / c / area at full size"""
     __slots__ = ("box", "m", "poly", "c", "area", "cls", "conf", "weak", "hist")
 
-    def __init__(self, small, s, cls, conf, weak):
-        ys, xs = np.nonzero(small)
-        self.box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-        self.m = small[self.box[1]:self.box[3], self.box[0]:self.box[2]].copy()
+    def __init__(self, small, s, cls, conf, weak, off=(0, 0)):
+        ys, xs = np.nonzero(small)                         # small: the 1/s mask, or a crop of it starting at off (x, y)
+        b = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+        self.m = small[b[1]:b[3], b[0]:b[2]].copy()
+        self.box = (b[0] + off[0], b[1] + off[1], b[2] + off[0], b[3] + off[1])
         cs, _ = cv2.findContours(self.m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         c = max(cs, key=cv2.contourArea).reshape(-1, 2)
         self.poly = ((c + np.array(self.box[:2])) * s + s / 2.0).astype(np.float32)
-        self.c = (float((xs.mean() + 0.5) * s), float((ys.mean() + 0.5) * s))
+        self.c = (float((xs.mean() + off[0] + 0.5) * s), float((ys.mean() + off[1] + 0.5) * s))
         self.area = float(len(xs) * s * s)
         self.cls, self.conf, self.weak, self.hist = int(cls), float(conf), weak, None
 
@@ -43,6 +44,25 @@ class Det:
         for k, v in st.items():
             setattr(self, k, v)
         self.hist = None
+
+
+def gpu_crops(masks):
+    """2026-11-29 speed: torch bool masks (n, h, w) on the GPU -> [(crop as numpy bool, (x0, y0)) or None if empty];
+    only each mask's box leaves the GPU (was: every full 1/s mask, then searched on the CPU) - same Det as before"""
+    import torch
+    out = []
+    if len(masks) == 0:
+        return out
+    rows, cols = masks.any(2), masks.any(1)                # all boxes at once on the GPU, one copy to the CPU
+    h, w = rows.shape[1], cols.shape[1]
+    ar_h, ar_w = torch.arange(h, device=masks.device), torch.arange(w, device=masks.device)
+    y0 = torch.where(rows, ar_h, h).amin(1); y1 = torch.where(rows, ar_h, -1).amax(1) + 1
+    x0 = torch.where(cols, ar_w, w).amin(1); x1 = torch.where(cols, ar_w, -1).amax(1) + 1
+    B = torch.stack([y0, y1, x0, x1], 1).cpu().numpy()
+    full = masks.cpu().numpy()
+    for k, (a0, a1, b0, b1) in enumerate(B):
+        out.append(None if a1 <= 0 else (full[k, a0:a1, b0:b1].copy(), (int(b0), int(a0))))
+    return out
 
 
 def inter(a, b):
@@ -112,53 +132,127 @@ def tray_outline(small, s):
     return (cv2.convexHull(np.vstack(cs)).reshape(-1, 2) * s + s / 2.0).astype(np.float32)
 
 
-def detect(model, frame, cfg, R):
+def part_split(md, conf, cls, strong, weak, toys, P, notes=None):
+    """runtime.part_split (2026-11-29, b4be f303-309: the model gave ONE mask over two touching black ducks with the higher
+    score (0.46-0.63) AND each duck's own mask with a low score (0.19-0.29); the clean-up kept the merged one). A strong mask
+    that holds >= 2 of the model's OTHER toy masks - each lying >= inside_frac inside it, each >= min_toy_frac of the
+    median strong toy's size (a whole toy, not a head / beak), at most max_overlap overlapping each other, together
+    covering >= cover_frac of it - is replaced by those masks (their scores raised to the normal minimum). md: the model's
+    masks (torch), conf / cls: numpy; strong / weak / toys: index lists. Returns strong, weak, conf (a copy)."""
+    if len(strong) < 1:
+        return strong, weak, conf
+    q = int(P.get("compute_step", 4))
+    M = (md[:, ::q, ::q] > 0.5).reshape(len(md), -1).float()
+    area = M.sum(1).cpu().numpy()
+    med = float(np.median(area[strong])) if strong else 0.0
+    inter = (M @ M.T).cpu().numpy()
+    conf = conf.copy()
+    used = set()
+    for a in sorted(strong, key=lambda k: -area[k]):
+        if a in used or area[a] <= 0:
+            continue
+        cand = [b for b in toys if b != a and b not in used and area[b] >= P["min_toy_frac"] * med
+                and conf[b] >= P["min_conf"] and inter[a, b] >= P["inside_frac"] * area[b]]
+        pick = []
+        for b in sorted(cand, key=lambda k: -conf[k]):
+            if all(inter[b, c] <= P["max_overlap"] * min(area[b], area[c]) for c in pick):
+                pick.append(b)
+        if len(pick) < 2:
+            continue
+        un = (M[pick].amax(0) * M[a]).sum().item()
+        if un < P["cover_frac"] * area[a]:
+            continue
+        was = [float(conf[b]) for b in pick]
+        strong = [k for k in strong if k != a]
+        for b in pick:
+            conf[b] = max(conf[b], P["part_conf"])
+            if b not in strong:
+                strong.append(b)
+        weak = [k for k in weak if k not in pick and k != a]
+        used.update(pick + [a])
+        if notes is not None:
+            notes.append(f"part_split: mask {a} (score {conf[a]:.2f}) -> masks {pick} (scores were "
+                         f"{', '.join(f'{c:.2f}' for c in was)})")
+    return strong, weak, conf
+
+
+def detect(model, frame, cfg, R, hands_out=None, notes=None):
     """-> tray outline (or None), strong toy masks (one per toy, on the tray), weak toy masks (conf below the normal
     one, not lying on a strong mask: only used to see that a KNOWN toy is still there)"""
     args = dict(cfg["model_predict_args"])
     conf_min = args["conf"]
     args["conf"] = min(conf_min, R["weak_conf"])
+    if (R.get("speed") or {}).get("half"):
+        args["half"] = True                                # runtime.speed.half (2026-11-29): FP16 toy model
+    fast = bool(R.get("fast_masks"))
+    if fast:                                               # runtime.fast_masks (2026-11-26): masks at the model's own size,
+        args["retina_masks"] = False                       # not full video size - everything below uses 1/mask_scale anyway
     r = model.predict(frame, verbose=False, **args)[0]
     if r.masks is None:
         return None, [], [], None
     s, tray_c = R["mask_scale"], cfg["classes"]["tray"]
     md = r.masks.data
-    if md.shape[1:] != frame.shape[:2]:
-        sys.exit("model_predict_args.retina_masks must be true (masks at full video size)")
+    if fast:                                               # letterboxed input size -> crop the padding -> 1/s of the frame
+        H0, W0 = frame.shape[:2]
+        h, w = md.shape[1:]
+        gain = min(h / H0, w / W0)
+        top, left = int(round((h - H0 * gain) / 2 - 0.1)), int(round((w - W0 * gain) / 2 - 0.1))
+        md = md[:, top:top + int(round(H0 * gain)), left:left + int(round(W0 * gain))]
+        if md.shape[1:] != (H0 // s, W0 // s):
+            import torch.nn.functional as F
+            md = F.interpolate(md[None].float(), size=(H0 // s, W0 // s), mode="bilinear", align_corners=False)[0]
+        sub = slice(None)                                  # already at 1/s
+        cfg = dict(cfg, toy_cleanup=dict(cfg["toy_cleanup"],
+                                         compute_scale=max(1, int(cfg["toy_cleanup"]["compute_scale"]) // s)))
+    else:
+        if md.shape[1:] != frame.shape[:2]:
+            sys.exit("model_predict_args.retina_masks must be true (masks at full video size)")
+        sub = slice(None, None, s)
     cls, conf = r.boxes.cls.cpu().numpy().astype(int), r.boxes.conf.cpu().numpy()
+    hand_c = cfg["classes"].get("hand", -1)                # v5 models also outline hands: never a toy
     trays = [i for i in range(len(cls)) if cls[i] == tray_c and conf[i] >= conf_min]
-    strong = [i for i in range(len(cls)) if cls[i] != tray_c and conf[i] >= conf_min]
-    weak = [i for i in range(len(cls)) if cls[i] != tray_c and conf[i] < conf_min]
-    tray, concave = None, None
+    strong = [i for i in range(len(cls)) if cls[i] not in (tray_c, hand_c) and conf[i] >= conf_min]
+    weak = [i for i in range(len(cls)) if cls[i] not in (tray_c, hand_c) and conf[i] < conf_min]
+    PS = R.get("part_split") or {}
+    if PS.get("use") and strong:                           # runtime.part_split: the model's own separate masks over a merged one
+        toys_all = [i for i in range(len(cls)) if cls[i] not in (tray_c, hand_c)]
+        strong, weak, conf = part_split(md, conf, cls, strong, weak, toys_all, dict(PS, part_conf=conf_min), notes)
+    if hands_out is not None:                              # runtime.hand_from_model: the model's hand masks at 1/s size
+        hands_out.extend(md[i, sub, sub] > 0.5 for i in range(len(cls)) if cls[i] == hand_c and conf[i] >= cfg["hand_person_conf"])
+    tray, concave, toy_tray = None, None, None
     if trays:
         i = max(trays, key=lambda k: conf[k])
-        tm = biggest(md[i, ::s, ::s].cpu().numpy() > 0.5)
-        toys = (md[strong, ::s, ::s].amax(0).cpu().numpy() > 0.5) if strong else np.zeros_like(tm)
+        tm = biggest(md[i, sub, sub].cpu().numpy() > 0.5)
+        toys = (md[strong][:, sub, sub].amax(0).cpu().numpy() > 0.5) if strong else np.zeros_like(tm)
         L = cv2.cvtColor(np.ascontiguousarray(frame[::s, ::s]), cv2.COLOR_BGR2LAB)[:, :, 0]
         cm = clean_tray(tm, toys, L, R["tray_clean"])
         tray = tray_outline(cm, s)
+        if R["tray_clean"].get("toys_on_raw"):            # 2026-11-28: which toys are on the tray = the MODEL's tray (the clean-up
+            toy_tray = tray_outline(tm, s)                 # cuts the empty part of a white tray -> toys there were dropped,
+                                                           # 14-41); the hand check + drawing keep the cleaned outline
         if tray is not None:                               # how far the tray mask is from convex (a tray is convex)
             hull = np.zeros(cm.shape, np.uint8)
             cs, _ = cv2.findContours(cm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.fillPoly(hull, [cv2.convexHull(np.vstack(cs))], 1)
             concave = int(np.count_nonzero(hull)) / max(1, int(np.count_nonzero(cm))) - 1.0
+    if toy_tray is None:
+        toy_tray = tray
     min_px = R["min_toy_px"]
     dets = []
     if strong:
         km, kc, kl = hp.toy_cleanup(md[strong], conf[strong], cls[strong], cfg)
-        small = km[:, ::s, ::s].cpu().numpy()
-        for j in range(len(small)):
-            if np.count_nonzero(small[j]) * s * s >= min_px:
-                d = Det(small[j], s, kl[j], kc[j], False)
-                if hp.on_tray(d.poly, tray, cfg):
+        for j, cr in enumerate(gpu_crops(km[:, sub, sub].bool())):
+            if cr is not None and np.count_nonzero(cr[0]) * s * s >= min_px:
+                d = Det(cr[0], s, kl[j], kc[j], False, off=cr[1])
+                if hp.on_tray(d.poly, toy_tray, cfg):
                     dets.append(d)
     weaks = []
-    for i in weak:
-        sm = md[i, ::s, ::s].cpu().numpy() > 0.5
-        if np.count_nonzero(sm) * s * s >= min_px:
-            d = Det(sm, s, cls[i], conf[i], True)
-            if hp.on_tray(d.poly, tray, cfg) and covered(d, dets) < R["double_on_toy_frac"]:
-                weaks.append(d)
+    if weak:
+        for i, cr in zip(weak, gpu_crops(md[weak][:, sub, sub] > 0.5)):
+            if cr is not None and np.count_nonzero(cr[0]) * s * s >= min_px:
+                d = Det(cr[0], s, cls[i], conf[i], True, off=cr[1])
+                if hp.on_tray(d.poly, toy_tray, cfg) and covered(d, dets) < R["double_on_toy_frac"]:
+                    weaks.append(d)
     return tray, dets, weaks, concave
 
 
@@ -171,12 +265,23 @@ class Observer:
 
     def __call__(self, frame):
         cfg = self.cfg
-        tray, dets, weaks, concave = detect(self.model, frame, cfg, self.R)
+        hm = [] if self.R.get("hand_from_model") else None
+        fut = None
+        if (self.R.get("speed") or {}).get("parallel_hands"):   # runtime.speed.parallel_hands (2026-11-29): MediaPipe
+            if not hasattr(self, "pool"):                  # (CPU) runs while the GPU models run - same result
+                from concurrent.futures import ThreadPoolExecutor
+                self.pool = ThreadPoolExecutor(max_workers=1)
+            fut = self.pool.submit(pv.hands_in_frame, self.hands, frame)
+        notes = []
+        tray, dets, weaks, concave = detect(self.model, frame, cfg, self.R, hands_out=hm, notes=notes)
         if tray is not None:
             self.tray = tray
-        pts = pv.hands_in_frame(self.hands, frame)
+        pts = fut.result() if fut is not None else pv.hands_in_frame(self.hands, frame)
         mp_hit = bool(pv.hand_in_tray(pts, self.tray, cfg))
-        pf, reach = arm(self.person, frame, self.tray, cfg, self.R["reach"]["scale"])
+        if hm is not None:                                 # v5: arms / hands from the one model (no person model)
+            pf, reach = arm_from_masks(hm, frame.shape, self.tray, cfg, self.R["reach"]["scale"], self.R["mask_scale"])
+        else:
+            pf, reach = arm(self.person, frame, self.tray, cfg, self.R["reach"]["scale"])
         if mp_hit:
             q = self.R["reach"]["scale"]
             h, w = frame.shape[0] // q, frame.shape[1] // q
@@ -185,7 +290,7 @@ class Observer:
                 for x, y in hp_ / q:
                     if 0 <= int(y) < h and 0 <= int(x) < w:
                         reach[int(y), int(x)] = True
-        return dict(tray=self.tray, tray_concave=concave, dets=dets, weaks=weaks, mp_hit=mp_hit, pf=pf,
+        return dict(tray=self.tray, tray_concave=concave, dets=dets, weaks=weaks, mp_hit=mp_hit, pf=pf, notes=notes,
                     reach=None if reach is None or not reach.any() else (reach.shape, np.packbits(reach)),
                     mp_pts=[np.round(p, 1).astype(np.float32) for p in pts])   # every MediaPipe hand (21 points each)
 
@@ -195,6 +300,9 @@ def arm(person, bgr, tray_poly, cfg, q):
     check) - plus every person pixel inside the tray zone at 1/q size (where the hand / arm reached)"""
     if tray_poly is None:
         return 0.0, None
+    S = (cfg.get("runtime") or {}).get("speed") or {}
+    if S.get("person_small"):                              # runtime.speed.person_small (2026-11-29): the person model at
+        return arm_small(person, bgr, tray_poly, cfg, q, S)   # person_imgsz (+ FP16), its masks at its own size
     res = person.predict(bgr, classes=[0], conf=cfg["hand_person_conf"], imgsz=cfg["hand_person_imgsz"],
                          retina_masks=True, verbose=False)[0]
     if res.masks is None:
@@ -212,10 +320,51 @@ def arm(person, bgr, tray_poly, cfg, q):
         mk = mk > 0.5
         if mk.shape != zone.shape:
             mk = cv2.resize(mk.astype(np.uint8), zone.shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
-        inter = mk & zone
-        best = max(best, int((mk & inner).sum()))
+        inter = mk & inner
+        best = max(best, int(inter.sum()))
         union |= inter
     small = cv2.resize(union.astype(np.uint8), (zone.shape[1] // q, zone.shape[0] // q), interpolation=cv2.INTER_AREA) > 0
+    return round(best / max(1, int(zone.sum())), 5), (small if small.any() else None)
+
+
+def arm_small(person, bgr, tray_poly, cfg, q, S):
+    """arm() with the person model at S.person_imgsz (+ FP16 when S.half) and its masks at the model's own size (the
+    letterbox padding cut off); the tray zone is drawn at that size too (its margin is relative to the tray's size).
+    Same two numbers: share of the tray zone covered by the biggest person mask + person pixels in the zone at 1/q."""
+    H0, W0 = bgr.shape[:2]
+    res = person.predict(bgr, classes=[0], conf=cfg["hand_person_conf"], imgsz=S["person_imgsz"], half=bool(S.get("half")),
+                         retina_masks=False, verbose=False)[0]
+    if res.masks is None:
+        return 0.0, None
+    md = res.masks.data
+    h, w = md.shape[1:]
+    g = min(h / H0, w / W0)
+    top, left = int(round((h - H0 * g) / 2 - 0.1)), int(round((w - W0 * g) / 2 - 0.1))
+    md = (md[:, top:top + int(round(H0 * g)), left:left + int(round(W0 * g))] > 0.5).cpu().numpy()
+    hh, ww = md.shape[1:]
+    zone = hp.tray_zone(np.asarray(tray_poly, np.float32).reshape(-1, 2) * [ww / W0, hh / H0], (hh, ww), cfg)
+    inter = md & zone[None]
+    best = int(inter.reshape(len(md), -1).sum(1).max()) if len(md) else 0
+    union = inter.any(0)
+    small = cv2.resize(union.astype(np.uint8), (W0 // q, H0 // q), interpolation=cv2.INTER_NEAREST) > 0
+    return round(best / max(1, int(zone.sum())), 5), (small if small.any() else None)
+
+
+def arm_from_masks(masks, shape, tray_poly, cfg, q, s):
+    """v5 (runtime.hand_from_model): the same two numbers as arm(), from the model's own hand masks (1/s size, torch bool):
+    share of the tray zone covered by the biggest hand mask + every hand pixel inside the tray zone at 1/q size"""
+    if tray_poly is None or not masks:
+        return 0.0, None
+    zone = hp.tray_zone(tray_poly, shape, cfg)[::s, ::s]
+    best, union = 0, np.zeros(zone.shape, bool)
+    for mk in masks:
+        mk = mk.cpu().numpy()
+        if mk.shape != zone.shape:
+            mk = cv2.resize(mk.astype(np.uint8), zone.shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
+        inter = mk & zone
+        best = max(best, int(inter.sum()))
+        union |= inter
+    small = cv2.resize(union.astype(np.uint8), (shape[1] // q, shape[0] // q), interpolation=cv2.INTER_AREA) > 0
     return round(best / max(1, int(zone.sum())), 5), (small if small.any() else None)
 
 
@@ -238,9 +387,9 @@ class Track:
         self.box, self.m, self.poly, self.c, self.area = d.box, d.m, d.poly, d.c, d.area
         self.past.append((t, d.box, d.m))
         self.votes[d.cls] += d.conf
-        self.conf = d.conf                                 # package: this frame's model confidence (results only, no decision)
         self.last_t, self.seen, self.visible = t, self.seen + 1, True
         self.weak_only = self.weak_only and d.weak
+        self.conf = d.conf                                 # package: this frame's model confidence (results only, no decision)
 
     @property
     def cls(self):
@@ -250,11 +399,11 @@ class Track:
         """this (known) toy takes over a track found later (same toy): its place, mask, votes and views"""
         self.box, self.m, self.poly, self.c, self.area = o.box, o.m, o.poly, o.c, o.area
         self.votes.update(o.votes)
-        self.conf = getattr(o, "conf", None)               # package: results only
         self.last_t, self.visible, self.missing = o.last_t, o.visible, False
         self.seen += o.seen
         self.hists, self.embs = (self.hists + o.hists)[-VIEWS:], (self.embs + o.embs)[-VIEWS:]
         self.past = deque(o.past, maxlen=PAST)
+        self.conf = getattr(o, "conf", None)               # package: results only
 
 
 VIEWS = 12                                   # replaced by reid_gallery_views in main()
@@ -274,10 +423,75 @@ def hist_of(d, frame, cfg):
     return d.hist
 
 
-def step(tracks, dets, frame, cfg, R, t):
+def det_part(d, part, x0, y0, cls):
+    """a Det for one piece (crop `part` placed at x0, y0 on the 1/mask_scale grid) of the mask d - same fields as Det()"""
+    s = float(np.sqrt(d.area / max(1, int(np.count_nonzero(d.m)))))   # d's mask scale (area = pixels * s * s)
+    ys, xs = np.nonzero(part)
+    o = Det.__new__(Det)
+    o.box = (x0 + int(xs.min()), y0 + int(ys.min()), x0 + int(xs.max()) + 1, y0 + int(ys.max()) + 1)
+    o.m = part[ys.min():ys.max() + 1, xs.min():xs.max() + 1].copy()
+    cs, _ = cv2.findContours(o.m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    c = max(cs, key=cv2.contourArea).reshape(-1, 2)
+    o.poly = ((c + np.array(o.box[:2])) * s + s / 2.0).astype(np.float32)
+    o.c = (float((xs.mean() + x0 + 0.5) * s), float((ys.mean() + y0 + 0.5) * s))
+    o.area = float(len(xs) * s * s)
+    o.cls, o.conf, o.weak, o.hist = int(cls), d.conf, d.weak, None
+    return o
+
+
+def split_merged(tracks, dets, S, notes=None):
+    """runtime.merge_split (2026-11-26, same-colour safety net): one mask that covers most of TWO or more toys seen on the
+    previous frame (each >= S.cover_frac of its last mask) but matches none of them alone (IoU < S.max_single_iou) = the
+    model merged touching toys -> split it: every pixel goes to the toy whose last mask is nearest. Pieces smaller than
+    S.min_part_frac of that toy's last mask are dropped (the rest of the toy is hidden). Returns the new detection list."""
+    vis = [x for x in tracks if x.visible and not x.missing]
+    if len(vis) < 2:
+        return dets
+    out = []
+    for d in dets:
+        nd = int(np.count_nonzero(d.m))
+        cand, best = [], 0.0
+        for x in vis:
+            i = inter(x, d)
+            if not i:
+                continue
+            nx = int(np.count_nonzero(x.m))
+            best = max(best, i / (nx + nd - i))
+            if i >= S["cover_frac"] * nx:
+                cand.append(x)
+        if len(cand) < 2 or best >= S["max_single_iou"]:
+            out.append(d)
+            continue
+        x0, y0, x1, y1 = d.box
+        dist = []
+        for x in cand:                                     # distance (crop of d) to each candidate's last mask
+            on = np.zeros((y1 - y0, x1 - x0), np.uint8)
+            a0, b0, a1, b1 = max(x0, x.box[0]), max(y0, x.box[1]), min(x1, x.box[2]), min(y1, x.box[3])
+            if a1 > a0 and b1 > b0:
+                on[b0 - y0:b1 - y0, a0 - x0:a1 - x0] = x.m[b0 - x.box[1]:b1 - x.box[1], a0 - x.box[0]:a1 - x.box[0]]
+            dist.append(cv2.distanceTransform((1 - on).astype(np.uint8), cv2.DIST_L2, 3))
+        owner = np.argmin(np.stack(dist), axis=0)
+        parts = []
+        for k, x in enumerate(cand):
+            part = d.m & (owner == k)
+            if np.count_nonzero(part) >= S["min_part_frac"] * np.count_nonzero(x.m):
+                parts.append(det_part(d, biggest(part), x0, y0, x.cls))
+        if len(parts) < 2:
+            out.append(d)
+            continue
+        out.extend(parts)
+        if notes is not None:
+            notes.append(f"merged mask split into {len(parts)} toys: " + ", ".join(f"#{x.key}" for x in cand))
+    return out
+
+
+def step(tracks, dets, frame, cfg, R, t, notes=None):
     """one frame of tracking for `tracks` (all of them, seen or hidden): seen toys by mask overlap, then hidden toys by
     place (moved with the tray's turn) + colour. Returns the masks left over (no toy of these tracks) and the tray's turn
     since the previous frame (2x3 matrix, full size; None when fewer than 3 toys were seen in both frames)."""
+    MS = R.get("merge_split") or {}
+    if MS.get("use") and notes is not None:                # only the main tracking passes notes (runtime.merge_split)
+        dets = split_merged(tracks, dets, MS, notes)
     vis = [x for x in tracks if x.visible and not x.missing]
     pairs, left = [], list(range(len(dets)))
     if vis and dets:
@@ -418,7 +632,10 @@ def cur_of(tracks):
 # ------------------------------------------------------------------ one video
 class Runtime:
     def __init__(self, cfg, R, fps, models):
+        if R.get("reid_max_cost") is not None:             # 1.3.1: the runtime's own "same toy" look limit (reid_max_cost
+            cfg = dict(cfg, reid_max_cost=R["reid_max_cost"])   # stays as it is for the labels)
         self.cfg, self.R, self.fps = cfg, R, fps
+        self.seen_hist, self.jump_t, self._frame = [], None, None   # 1.3.1 jump rule / swap check
         self.model, self.hands, self.person, self.emb = models
         sec = lambda v: max(1, int(round(v * fps)))
         self.hold, self.settle, self.confirm, self.start = (sec(R["hand_hold_s"]), sec(R["settle_s"]), sec(R["confirm_s"]),
@@ -436,6 +653,8 @@ class Runtime:
         self.arm_alone = deque()                           # recent frames with an arm but no MediaPipe hand
         self.shown, self.tray, self.events, self.log = None, None, [], []
         self.motion = {}                                   # {frame: tray's turn since the frame before} - drawing only
+        self.recheck = None                                # runtime.id_recheck: the decision after the last hand, re-checked later
+        self.rm = dict(gal={}, ret={}, last=-10 ** 9)      # runtime.return_rematch: looks of missing toys, toys back since
 
     def outlines(self, vis, t):
         """the outline drawn for each toy seen on this frame (display.smooth; no section in the config = off)"""
@@ -596,11 +815,61 @@ class Runtime:
             if n >= max(T["min_toys"], T["fit_min_share"] * len(pairs)):
                 mp, cost = hp.match_ids(known_of(known, pos), cur_of(cur), Hc, c2)
                 return mp, cost, f"look + place (turn from {n} of {len(pairs)} best toys)"
+        A = self.R.get("place_anchor") or {}
+        if A.get("use") and pos:
+            got = self.anchor_match(known, cur, pos, c2, A)
+            if got is not None:
+                return got
         return mp, cost, "look only (toys moved)"
+
+    def anchor_match(self, known, cur, pos, c2, A):
+        """runtime.place_anchor (fix 6, 2026-11-29, Farhan_2026 f496: the hand moved half the toys -> look only for ALL
+        of them, and two yellow ducks seen from other sides got each other's IDs; the right one lay 5 px from its
+        predicted place). Toys still lying where the tray's turn (measured before the hand) puts an ID - mutual nearest,
+        within max_toys toy sizes, same kind, look cost <= reid_max_cost - keep that ID by place; only the others are
+        matched by look. Used when at least max(min_toys, min_share of the toys) lie like that (the turn prediction holds)."""
+        size = float(np.median([np.sqrt(max(1.0, x.area)) for x in cur]))
+        lim = A["max_toys"] * size
+        P = {k.key: pos.get(k.key) for k in known if pos.get(k.key) is not None}
+        d = lambda x, i: float(np.hypot(P[i][0] - x.c[0], P[i][1] - x.c[1]))
+        kc = {k.key: k.cls for k in known}
+        near_id = {x.key: min((i for i in P if kc[i] == x.cls), key=lambda i: d(x, i), default=None) for x in cur}
+        anchors = {}
+        for x in cur:
+            i = near_id[x.key]
+            if i is None or d(x, i) > lim:
+                continue
+            if min(cur, key=lambda y: d(y, i) if y.cls == kc[i] else 1e9) is not x:
+                continue                                   # not mutual nearest
+            anchors[x.key] = i
+        if len(anchors) < max(A["min_toys"], A["min_share"] * len(cur)):
+            return None
+        inf = dict(c2, reid_max_cost=float("inf"))
+        by = {k.key: k for k in known}
+        cost = {}
+        for xk, i in list(anchors.items()):
+            x = next(y for y in cur if y.key == xk)
+            _, c_ = hp.match_ids(known_of([by[i]]), cur_of([x]), None, inf)
+            if c_[xk] > c2["reid_max_cost"]:
+                del anchors[xk]                            # another toy lies there now
+            else:
+                cost[xk] = c_[xk]
+        if len(anchors) < max(A["min_toys"], A["min_share"] * len(cur)):
+            return None
+        rest_k = [k for k in known if k.key not in anchors.values()]
+        rest_c = [x for x in cur if x.key not in anchors]
+        mp = {x.key: None for x in cur}
+        mp.update(anchors)
+        if rest_k and rest_c:
+            m2, c2_ = hp.match_ids(known_of(rest_k, pos), cur_of(rest_c), None, c2)
+            mp.update(m2); cost.update(c2_)
+        return mp, cost, f"look only (toys moved; {len(anchors)} of {len(cur)} kept by place)"
 
     def resolve(self, frame, t, after_hand):
         """toys of the window -> IDs (see the rules at the top)"""
         R = self.R
+        if after_hand and self.jump_t is not None:         # 1.3.1 jump rule: no hand was seen, so a toy not found is MISSING
+            self.hand_t0, self.reach = self.last_sign - 100 * self.fps, []   # (not "hidden" by the brief-hand / reach rules)
         need = max(R["confirm_min_frames"], int(np.ceil(R["confirm_min_share"] * (t - self.win_t0 + 1))))
         strong = [x for x in self.window if not x.weak_only and x.seen >= need and x.hists]
         weak = [x for x in self.window if x.weak_only and x.seen >= need and x.hists]
@@ -624,12 +893,19 @@ class Runtime:
                                 f"{len(weak)} weak; turn {'measured' if self.G is not None else 'NOT measured'} before the hand"))
         by_key = {x.key: x for x in self.roster}
         taken = set()
+        RC = R.get("id_recheck") or {}
+        gal = {}                                           # id_recheck: each toy's look from BEFORE the hand (IDs by look only)
         strong.sort(key=lambda x: (x.c[1], x.c[0]))      # new IDs numbered top to bottom, left to right
         for x in strong:
             i = mp.get(x.key)
             info = f"{x.key} cls {x.cls} seen {x.seen} area {x.area:.0f} c ({x.c[0]:.0f},{x.c[1]:.0f})"
             if i is not None and i not in taken:
+                if RC.get("use") and after_hand and by_key[i].hists and (not RC["look_only"] or "look only" in how.get(x.key, "")):
+                    gal[i] = (list(by_key[i].hists), list(by_key[i].embs), by_key[i].area, by_key[i].cls)
+                was_missing = by_key[i].missing
                 by_key[i].take(x)
+                if was_missing:
+                    self.rm_returned(i, t, x)
                 taken.add(i)
                 self.log.append((t, f"  {info} -> #{i} ({how.get(x.key)}, cost {cost.get(x.key)})"))
             else:
@@ -639,6 +915,7 @@ class Runtime:
                 taken.add(x.key)
                 self.events.append((t, "new toy", x.key))
                 self.log.append((t, f"  {info} -> NEW #{x.key}"))
+                self.rm_returned(x.key, t, x, new=True)
         # toys on the tray before the hand and not found: a weak mask shows it is still there? else MISSING
         lost = [x for x in before if x.key not in taken]
         if lost and weak:
@@ -665,10 +942,153 @@ class Runtime:
                     self.log.append((t, f"  #{x.key} cls {x.cls} not found, but the hand never reached it -> hidden"))
                     continue
                 x.missing, x.visible = True, False
+                self.rm_missing(x)
                 self.events.append((t, "missing", x.key))
                 self.log.append((t, f"  #{x.key} cls {x.cls} MISSING"))
         self.window, self._P = [], {}
         self.trail.clear()
+        self.jump_t = None
+        self.recheck = dict(t=t, gal=gal, new={i: [] for i in gal}) if len(gal) >= 2 else None
+
+    def look_cost(self, gal, views, area):
+        """mean look cost (the ID look terms: colour + DINOv2 + size) of `views` [(hist, emb)] against gallery gal"""
+        cfg, (hists, embs, area_k, _) = self.cfg, gal
+        es = [e for e in embs if e is not None]
+        vals = []
+        for h, e in views:
+            c = cfg["reid_w_app"] * min(cv2.compareHist(hh, h, cv2.HISTCMP_BHATTACHARYYA) for hh in hists)
+            if e is not None and es:
+                c += cfg["reid_w_emb"] * min(1.0 - float(ee @ e) for ee in es)
+            vals.append(c + cfg["reid_w_size"] * min(1.0, abs(float(np.log(area / max(1.0, area_k))))))
+        return float(np.mean(vals))
+
+    def id_recheck(self, t):
+        """runtime.id_recheck (2026-11-28, 14-41 #2 <-> #3): IDs given by look only after a hand are checked again delay_s
+        later with the views each toy showed SINCE the decision (more views, toys settled). Two toys of one kind whose
+        IDs fit clearly better swapped (by > margin) swap IDs back. Best pair first, each toy at most once."""
+        RC, rc = self.R["id_recheck"], self.recheck
+        by_key = {x.key: x for x in self.roster}
+        ks = [k for k in rc["gal"] if k in by_key and not by_key[k].missing and len(rc["new"][k]) >= RC["min_views"]]
+        cands = []
+        for i, a in enumerate(ks):
+            for b in ks[i + 1:]:
+                if rc["gal"][a][3] != rc["gal"][b][3] or by_key[a].cls != by_key[b].cls:
+                    continue
+                A, B = by_key[a], by_key[b]
+                keep = (self.look_cost(rc["gal"][a], rc["new"][a], A.area) +
+                        self.look_cost(rc["gal"][b], rc["new"][b], B.area))
+                swap = (self.look_cost(rc["gal"][a], rc["new"][b], B.area) +
+                        self.look_cost(rc["gal"][b], rc["new"][a], A.area))
+                if swap + RC["margin"] < keep:
+                    cands.append((keep - swap, a, b, keep, swap))
+        used = set()
+        for _, a, b, keep, swap in sorted(cands, reverse=True):
+            if a in used or b in used:
+                continue
+            used |= {a, b}
+            A, B = by_key[a], by_key[b]
+            for att in ("box", "m", "poly", "c", "area", "past", "last_t", "visible", "view_t"):
+                tmp = getattr(A, att); setattr(A, att, getattr(B, att)); setattr(B, att, tmp)
+            for k, X, src in ((a, A, b), (b, B, a)):       # the gallery: its own look from before + the views of its toy since
+                g = rc["gal"][k]
+                X.hists = (g[0] + [h for h, _ in rc["new"][src]])[-VIEWS:]
+                X.embs = (g[1] + [e for _, e in rc["new"][src]])[-VIEWS:]
+            self.events.append((t, "ids swapped (recheck)", f"{a}<->{b}"))
+            self.log.append((t, f"  ID RECHECK {RC['delay_s']:g} s after the hand: #{a} <-> #{b} (keep {keep:.3f}, "
+                                f"swap {swap:.3f})"))
+        if not cands:
+            self.log.append((t, f"  ID RECHECK: {len(ks)} toys by look only, no swap"))
+
+    def rm_missing(self, x):
+        """return_rematch: keep the look of a toy that just went missing (its own toy, before anything came back)"""
+        if (self.R.get("return_rematch") or {}).get("use"):
+            self.rm["gal"][x.key] = (list(x.hists), list(x.embs), x.area, x.cls)
+            self.rm["ret"].pop(x.key, None)
+
+    def rm_returned(self, key, t, own, new=False):
+        """return_rematch: toy `key` came back (or is NEW) while toys of its kind are missing -> re-matched later"""
+        RM = self.R.get("return_rematch") or {}
+        if not RM.get("use") or not self.rm["gal"]:
+            return
+        if new:
+            cls = own.cls
+            missing = {x.key for x in self.roster if x.missing}   # a toy of its kind still missing, or back but not
+            if not any(g[3] == cls and (k in missing or k in self.rm["ret"]) for k, g in self.rm["gal"].items()):
+                return                                     # settled (its ID may belong to this new toy)
+        self.rm["ret"][key] = dict(t=t, views=[], new=key not in self.rm["gal"],
+                                   seen=list(zip(own.hists, own.embs))[-VIEWS:])   # the arriving toy's own views
+
+    def rematch(self, t):
+        """runtime.return_rematch (fix 4, 2026-11-29, Farhan_2026: all 19 toys off, thrown back one by one -> 8 of 18 got
+        their own ID back): every every_s, the toys that came back (and NEW toys while toys of their kind are missing)
+        are matched TOGETHER (one best pairing, Hungarian) with their views since they came back against the look each
+        missing toy had when it went missing; if that pairing is better by > margin, the IDs move to it. Counts cannot
+        change (same toys seen, one ID each, same kind). A toy back for more than hold_s is settled (left out)."""
+        RM, rm = self.R["return_rematch"], self.rm
+        missing = {x.key for x in self.roster if x.missing}
+        by_key = {x.key: x for x in self.roster}
+        open_cls = {rm["gal"][k][3] for k in missing if k in rm["gal"]}   # kinds with a toy still missing: group open
+        for k, r_ in list(rm["ret"].items()):
+            if k not in by_key:
+                del rm["ret"][k]
+            elif by_key[k].cls in open_cls:
+                r_["t_open"] = t                           # settles only hold_s after the last toy of its kind is back
+            elif t - max(r_["t"], r_.get("t_open", r_["t"])) > RM["hold_s"] * self.fps:
+                del rm["ret"][k]
+        for k in [k for k in rm["gal"] if k not in missing and k not in rm["ret"]]:
+            del rm["gal"][k]                               # settled, or back by a hand long ago
+        if not rm["ret"] or t - rm["last"] < RM["every_s"] * self.fps:
+            return
+        rm["last"] = t
+        rows = [k for k, r_ in rm["ret"].items() if k in by_key and not by_key[k].missing and len(r_["views"]) >= RM["min_views"]]
+        if len(rows) < 1:
+            return
+        cols = [k for k in rm["gal"] if k in missing or k in rows] + [k for k in rows if k not in rm["gal"]]
+        if len(cols) < 2:
+            return
+        BIG = 1e6
+        C = np.full((len(rows), len(cols)), BIG)
+        for i, k in enumerate(rows):
+            X = by_key[k]
+            views = rm["ret"][k]["views"][-RM["views"]:]
+            for j, c in enumerate(cols):
+                if c in rm["gal"]:
+                    if rm["gal"][c][3] == X.cls:
+                        C[i, j] = self.look_cost(rm["gal"][c], views, X.area)
+                elif by_key[c].cls == X.cls:
+                    C[i, j] = self.cfg["reid_max_cost"]   # stays / becomes a NEW toy
+        now = sum(C[i, cols.index(k)] for i, k in enumerate(rows))
+        r, c = linear_sum_assignment(C)
+        best = float(C[r, c].sum())
+        if not (best + RM["margin"] < now) or best >= BIG:
+            return
+        to = {rows[i]: cols[j] for i, j in zip(r, c)}
+        if all(a == b for a, b in to.items()):
+            return
+        att = ("box", "m", "poly", "c", "area", "past", "last_t", "visible", "view_t")
+        phys = {k: {a: getattr(by_key[k], a) for a in att} for k in rows}
+        views = {k: rm["ret"][k]["views"] for k in rows}
+        rets = {k: rm["ret"].pop(k) for k in rows}
+        for k in rows:                                     # every re-matched ID: off first, then gets its toy
+            by_key[k].missing, by_key[k].visible = True, False
+        for k, j in to.items():
+            X = by_key[j]
+            for a in att:
+                setattr(X, a, phys[k][a])
+            X.missing = False
+            g = rm["gal"].get(j)
+            X.hists = ((g[0] if g else []) + [h for h, _ in views[k]])[-VIEWS:]
+            X.embs = ((g[1] if g else []) + [e for _, e in views[k]])[-VIEWS:]
+            rm["ret"][j] = dict(rets[k], new=j not in rm["gal"])
+        gone = [k for k in rows if k not in to.values()]
+        for k in gone:
+            if k in rm["gal"]:
+                continue                                   # an old ID left without a toy: missing again (as before it came back)
+            self.roster.remove(by_key[k])                  # a NEW ID left without a toy: it never existed
+        moved = ", ".join(f"{k}->#{j}" for k, j in sorted(to.items()) if k != j)
+        self.events.append((t, "ids rematched", moved))
+        self.log.append((t, f"  RETURN REMATCH ({len(rows)} toys back, {len(cols)} IDs): toy of #{moved} (cost {now:.2f} -> "
+                            f"{best:.2f})"))
 
     def reached(self, x):
         """could the hand have taken toy x? its place (moved with the tray's turn) on each frame of the hand moment lies
@@ -717,6 +1137,39 @@ class Runtime:
         mp, cost = hp.match_ids(known_of(toys), cur_of([p]), None, dict(self.cfg, reid_max_cost=float("inf")))
         return next(x for x in toys if x.key == mp[p.key]), cost[p.key]
 
+    def swap_check(self, xh, g, p, t):
+        """1.3.1 (runtime.swap_check): hidden toy xh has just taken mask p. If a SEEN neighbour of the same kind looks like
+        p's toy and its own mask looks like xh's toy (one mask over two toys, then the split went to the wrong toy;
+        2026-11-25 Chetan f573 #12/#15, 14-41 f3740 #3/#15), the two toys swap places. g = xh's look before it took p."""
+        S = self.R.get("swap_check") or {}
+        if not S.get("use") or self._frame is None:
+            return
+        cfg = self.cfg
+        def look(hists, embs, area_k, hist, emb, area):    # same terms as the ID look cost (colour + DINOv2 + size)
+            c = cfg["reid_w_app"] * min(cv2.compareHist(h, hist, cv2.HISTCMP_BHATTACHARYYA) for h in hists)
+            es = [e for e in embs if e is not None]
+            if emb is not None and es:
+                c += cfg["reid_w_emb"] * min(1.0 - float(e @ emb) for e in es)
+            return c + cfg["reid_w_size"] * min(1.0, abs(float(np.log(area / max(1.0, area_k)))))
+        ph, pe, size = p.hists[-1], (p.embs[-1] if p.embs else None), np.sqrt(max(1.0, p.area))
+        best = None
+        for v in self.roster:
+            if v is xh or v.missing or not v.visible or v.cls != xh.cls or v.last_t != t:
+                continue
+            if np.hypot(v.c[0] - xh.c[0], v.c[1] - xh.c[1]) > S["radius_toys"] * size:
+                continue
+            d = hp.descriptor(self._frame, v.poly, cfg, self.emb)
+            keep = look(g[0], g[1], g[2], ph, pe, p.area) + look(v.hists, v.embs, v.area, d["hist"], d["emb"], v.area)
+            swap = look(v.hists, v.embs, v.area, ph, pe, p.area) + look(g[0], g[1], g[2], d["hist"], d["emb"], v.area)
+            if swap + S["margin"] < keep and (best is None or keep - swap > best[0]):
+                best = (keep - swap, v, keep, swap)
+        if best:
+            _, v, keep, swap = best
+            for a in ("box", "m", "poly", "c", "area", "past", "last_t", "visible"):
+                tmp = getattr(xh, a); setattr(xh, a, getattr(v, a)); setattr(v, a, tmp)
+            self.events.append((t, "ids swapped", f"{xh.key}<->{v.key}"))
+            self.log.append((t, f"  SWAP CHECK: #{xh.key} <-> #{v.key} (keep {keep:.2f}, swap {swap:.2f})"))
+
     def adopt(self, p, t, quick=False):
         """pending mask p -> a hidden toy (it shows again), a missing toy (back without the hand being seen) or NEW.
         quick (seen >= hidden_min_s only): only a hidden toy it clearly looks like (counts cannot change). Returns True
@@ -729,30 +1182,65 @@ class Runtime:
         costs = (f"look cost: hidden {'-' if xh is None else f'#{xh.key} {ch:.2f}'}, "
                  f"missing {'-' if xm is None else f'#{xm.key} {cm:.2f}'}")
         back = xm is not None and cm <= self.cfg["reid_max_cost"] and (xh is None or cm + R["back_margin"] < ch)
+        RM = R.get("return_rematch") or {}
+        if RM.get("use") and self.rm["ret"] and hidden:    # fix 4: a toy whose ID is still being re-matched (just back) shows
+            size = np.sqrt(max(1.0, p.area))               # again where it went: that toy (place first), the ID is settled
+            near = [x for x in hidden if x.key in self.rm["ret"]   # by the re-match - counts stay right
+                    and np.hypot(x.c[0] - p.c[0], x.c[1] - p.c[1]) <= RM["near_toys"] * size]
+            own = []                                       # ... or anywhere, if it looks more like the just-back toy AS IT
+            for x in hidden:                               # LOOKED SINCE IT CAME BACK than like any missing toy (its ID may
+                r_ = self.rm["ret"].get(x.key)             # still be wrong, so not its ID's old look)
+                if r_ and r_["seen"]:
+                    c_ = self.look_cost(([h for h, _ in r_["seen"]], [e for _, e in r_["seen"]], x.area, x.cls),
+                                        [(p.hists[-1], p.embs[-1] if p.embs else None)], p.area)
+                    if xm is None or c_ < cm:
+                        own.append((c_, x))
+            if near or own:
+                xh = (min(near, key=lambda x: np.hypot(x.c[0] - p.c[0], x.c[1] - p.c[1])) if near
+                      else min(own, key=lambda v: v[0])[1])
+                g = (list(xh.hists), list(xh.embs), xh.area)
+                xh.take(p)
+                self.log.append((t, f"mask seen {p.seen} frames at ({p.c[0]:.0f},{p.c[1]:.0f}) cls {p.cls} -> hidden "
+                                    f"#{xh.key} (just back, shows again where it went; {costs})"))
+                return True
         if quick:
+            BQ = R.get("back_quick") or {}                 # runtime.back_quick (fix 5): a missing toy it clearly looks like
+            if (BQ.get("use") and back and xh is None and cm <= BQ["max_cost"]
+                    and p.seen >= max(1, int(round(BQ["min_s"] * self.fps)))):
+                xm.take(p)
+                self.events.append((t, "back", xm.key))
+                self.log.append((t, f"mask seen {p.seen} frames cls {p.cls} -> missing #{xm.key} is BACK (quick; {costs})"))
+                self.rm_returned(xm.key, t, p)
+                return True
             if xh is None or back or ch > R["hidden_quick_max_cost"]:
                 return False                               # not clear yet: wait for new_min_s
             qm = R.get("quick_margin")                     # rule (a): a missing toy looks about as good -> wait too
             if qm is not None and xm is not None and cm < ch + qm:
                 return False
+            g = (list(xh.hists), list(xh.embs), xh.area)
             xh.take(p)
             self.log.append((t, f"mask seen {p.seen} frames at ({p.c[0]:.0f},{p.c[1]:.0f}) cls {p.cls} -> hidden "
                                 f"#{xh.key} (quick; {costs})"))
+            self.swap_check(xh, g, p, t)
             return True
         if xh is not None and not back:                    # closest hidden toy of its kind (the same toys come back)
+            g = (list(xh.hists), list(xh.embs), xh.area)
             xh.take(p)
             self.log.append((t, f"mask seen {p.seen} frames at ({p.c[0]:.0f},{p.c[1]:.0f}) cls {p.cls} -> hidden "
                                 f"#{xh.key} ({costs})"))
+            self.swap_check(xh, g, p, t)
             return True
         if back:                                           # a missing toy back without the hand being seen
             xm.take(p)
             self.events.append((t, "back", xm.key))
+            self.rm_returned(xm.key, t, p)
             self.log.append((t, f"mask seen {p.seen} frames cls {p.cls} -> missing #{xm.key} is BACK ({costs})"))
             return True
         p.key, p.missing = self.next_id, False
         self.next_id += 1
         self.roster.append(p)
         self.events.append((t, "new toy (no hand)", p.key))
+        self.rm_returned(p.key, t, p, new=True)
         self.log.append((t, f"mask seen {p.seen} frames at ({p.c[0]:.0f},{p.c[1]:.0f}) cls {p.cls} -> NEW #{p.key} (no hand; "
                             f"{costs})"))
         return True
@@ -760,6 +1248,19 @@ class Runtime:
     # ---- one frame
     def frame(self, frame, t, obs):
         cfg, R = self.cfg, self.R
+        self._frame = frame
+        J = R.get("jump") or {}
+        if J.get("use"):                                   # 1.3.1 jump rule: many toys appear / vanish at once with no hand
+            known = sum(1 for x in self.roster if not x.missing)   # (a cut, the camera bumped, the view blocked) -> treated
+            old = [s for (tt, s, st) in self.seen_hist if t - tt == J["frames"] and st == "run"]   # like a hand moment
+            if self.state == "run" and old and known >= 4 and abs(len(obs["dets"]) - old[0]) >= max(J["min_toys"],
+                                                                                                  J["frac"] * known):
+                obs = dict(obs, mp_hit=True, pf=1.0, mp_pts=None)
+                self.jump_t = t
+                self.events.append((t, "sudden jump", ""))
+                self.log.append((t, f"  SUDDEN JUMP: toys seen {old[0]} -> {len(obs['dets'])} of {known} known, no hand "
+                                    f"-> treated as a hand moment"))
+            self.seen_hist = (self.seen_hist + [(t, len(obs["dets"]), self.state)])[-(J["frames"] + 2):]
         dets, weaks, mp_hit, pf = obs["dets"], obs["weaks"], obs["mp_hit"], obs["pf"]
         self.tray = obs["tray"]
         H = R["hand"]
@@ -784,6 +1285,9 @@ class Runtime:
         st = self.state
         if strong and st in ("start", "run"):
             self.reach, self.hand_t0 = [], t               # a new hand moment: where it reaches starts empty
+            self.recheck = None                            # id_recheck: a new hand before the re-check -> not re-checked
+            for r_ in self.rm["ret"].values():
+                r_["views"] = []                           # return_rematch: only views after this hand count
         if obs.get("reach") is not None and (strong or st in ("hand", "settle")):
             sh, pk = obs["reach"]
             self.reach.append((t, np.unpackbits(pk)[:sh[0] * sh[1]].reshape(sh).astype(bool)))
@@ -814,11 +1318,26 @@ class Runtime:
                 self.resolve(frame, t, self.state == "confirm")
                 self.state = "run"
         elif self.state == "run":
-            left, self.motion[t] = step(self.roster, dets, frame, cfg, R, t)
+            notes = []
+            left, self.motion[t] = step(self.roster, dets, frame, cfg, R, t, notes)
+            for n in notes:
+                self.log.append((t, "  MERGE SPLIT: " + n))
             self.motion = {k: v for k, v in self.motion.items() if k > t - PAST}
             for x in self.roster:
                 if x.visible and x.last_t == t:
                     add_view(x, frame, cfg, self.emb, t, self.every)
+                    if self.recheck is not None and x.key in self.recheck["new"] and x.view_t == t:
+                        self.recheck["new"][x.key].append((x.hists[-1], x.embs[-1]))   # a view taken since the decision
+            if self.rm["ret"]:
+                for x in self.roster:
+                    r_ = self.rm["ret"].get(x.key)
+                    if r_ is not None and x.visible and x.last_t == t and x.view_t == t:
+                        r_["views"].append((x.hists[-1], x.embs[-1]))
+                        r_["seen"] = (r_["seen"] + [(x.hists[-1], x.embs[-1])])[-VIEWS:]
+                self.rematch(t)
+            if self.recheck is not None and t - self.recheck["t"] >= self.R["id_recheck"]["delay_s"] * self.fps:
+                self.id_recheck(t)
+                self.recheck = None
             self.pending_step(frame, left, t)
             self.trail.append((t, {x.key: x.c for x in self.roster if not x.missing and x.visible and x.last_t == t}))
         if self.state == "run":
@@ -1043,3 +1562,8 @@ def draw(frame, out, cfg, D):
         cv2.putText(vis, txt, (bx0 + pad, by0 + pad + tht), cv2.FONT_HERSHEY_SIMPLEX, sc2,
                     tuple(D["colours"]["banner_text"]), th2, cv2.LINE_AA)
     return vis
+
+
+# ------------------------------------------------------------------ video file
+# ------------------------------------------------------------------ check against the labels
+# ------------------------------------------------------------------ main

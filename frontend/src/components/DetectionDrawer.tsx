@@ -1,7 +1,7 @@
 
 
 import React from 'react';
-import { AnomalyStatus, DuckEntity, DetectionMetrics, LogEntry, CameraConfig } from '../types';
+import { AnomalyStatus, DuckEntity, DetectionMetrics, LogEntry, CameraConfig, IdEvent } from '../types';
 import {
   AlertTriangle,
   ChevronLeft,
@@ -12,7 +12,7 @@ import {
   ArrowUp,
   ArrowDown,
   Hand,
-  Trash2,
+  History,
 } from 'lucide-react';
 import { Badge, IconButton } from './ui';
 import { playWaterDropSound } from '../utils/audio';
@@ -58,6 +58,60 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
   onClearVideo,
 }) => {
   const mlStats = useInferenceStore((state) => state.stats);
+  const [showIdEvents, setShowIdEvents] = React.useState(false);
+  const idEvents: IdEvent[] = Array.isArray(mlStats.id_events) ? mlStats.id_events : [];
+
+  React.useEffect(() => {
+    if (idEvents.length === 0) {
+      setShowIdEvents(false);
+    }
+  }, [idEvents.length]);
+
+  const formatIdList = (ids: number[], type: string) => {
+    if (!ids || ids.length === 0) return type === 'sudden_jump' ? 'Scene re-checked' : '--';
+    const labels = ids.map((n) => `#${String(n).padStart(2, '0')}`);
+    return type === 'swapped' ? labels.join(' ↔ ') : labels.join(', ');
+  };
+
+  const getIdEventMeta = (type: string) => {
+    switch (type) {
+      case 'swapped':
+        return {
+          label: 'SWAPPED',
+          badgeClass: 'bg-[var(--accent-pond-subtle)] text-[var(--accent-pond)] border-[var(--accent-pond)]/30',
+        };
+      case 'rematched':
+        return {
+          label: 'REMATCHED',
+          badgeClass: 'bg-violet-500/15 text-violet-600 dark:text-violet-400 border-violet-500/30',
+        };
+      case 'back':
+        return {
+          label: 'RETURNED',
+          badgeClass: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30',
+        };
+      case 'new':
+        return {
+          label: 'NEW ID',
+          badgeClass: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30',
+        };
+      case 'missing':
+        return {
+          label: 'MISSING',
+          badgeClass: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30',
+        };
+      case 'sudden_jump':
+        return {
+          label: 'JUMP',
+          badgeClass: 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30',
+        };
+      default:
+        return {
+          label: type.toUpperCase(),
+          badgeClass: 'bg-[var(--bg-card-subtle)] text-[var(--text-secondary)] border-[var(--border-color)]',
+        };
+    }
+  };
 
   // Format uptime in hh:mm:ss
   const formatTime = (seconds: number) => {
@@ -392,6 +446,24 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
           </div>
           {hasDetections && (
             <div className="flex items-center gap-1.5">
+              {idEvents.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    playWaterDropSound();
+                    setShowIdEvents((prev) => !prev);
+                  }}
+                  title={showIdEvents ? 'Return to Detection Gallery' : 'View ID swap, rematch & tracking events'}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold border transition-colors cursor-pointer ${
+                    showIdEvents
+                      ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] border-[var(--btn-primary-bg)]'
+                      : 'bg-[var(--accent-pond-subtle)] text-[var(--accent-pond)] border-[var(--accent-pond)]/30 hover:opacity-90'
+                  }`}
+                >
+                  <History className="w-2.5 h-2.5" />
+                  <span>{showIdEvents ? 'Gallery' : `Events ${idEvents.length}`}</span>
+                </button>
+              )}
               {anomalyDucks.length > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-[var(--status-anomaly-bg)] text-[var(--status-anomaly-text)] border border-[var(--status-anomaly-border)]">
                   {anomalyDucks.length} Alert{anomalyDucks.length !== 1 ? 's' : ''}
@@ -403,32 +475,99 @@ export const DetectionDrawer: React.FC<DetectionDrawerProps> = ({
                 }`}>
                 {ducks.length} Total
               </span>
-              {/* {onClearVideo && (
-                <button
-                  onClick={() => {
-                    playWaterDropSound();
-                    onClearVideo();
-                  }}
-                  title="Clear video and all detection cards"
-                  className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 hover:bg-rose-500 text-rose-500 hover:text-white border border-rose-500/30 transition-all cursor-pointer"
-                >
-                  <Trash2 className="w-2.5 h-2.5" />
-                  <span>Clear</span>
-                </button>
-              )} */}
             </div>
           )}
         </div>
 
         <div className="w-full flex-1 min-h-0 flex flex-col overflow-hidden">
-          {hasDetections ? (
-            <DetectionGallery
-              ducks={ducks}
-              selectedDuckId={selectedDuckId}
-              onSelectDuck={onSelectDuck}
-              anomalyStatus={anomalyStatus}
-              expectedCount={anomalyStatus.expectedCount}
-            />
+          {showIdEvents && idEvents.length > 0 ? (
+            <div className="flex flex-col gap-1.5 w-full flex-1 min-h-0 overflow-y-auto custom-scrollbar pr-0.5">
+              {[...idEvents].reverse().map((ev, idx) => {
+                const meta = getIdEventMeta(ev.type);
+                const thumbEntries = ev.thumbnails ? Object.entries(ev.thumbnails) : [];
+                return (
+                  <div
+                    key={`${ev.frame_index}-${ev.type}-${idx}`}
+                    className="p-2 rounded-xl border border-[var(--border-color)] bg-[var(--bg-card-subtle)] flex flex-col gap-1.5 shrink-0"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`px-1.5 py-0.2 rounded text-[8.5px] font-bold border shrink-0 ${meta.badgeClass}`}>
+                          {meta.label}
+                        </span>
+                        <span className="text-[11px] font-mono font-bold text-[var(--text-primary)] truncate">
+                          {formatIdList(ev.ids, ev.type)}
+                        </span>
+                      </div>
+                      <span className="text-[9.5px] font-mono text-[var(--text-secondary)] shrink-0">
+                        f.{ev.frame_index}
+                      </span>
+                    </div>
+                    {thumbEntries.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {thumbEntries.map(([tid, src]) => (
+                          <button
+                            key={tid}
+                            type="button"
+                            onClick={() => {
+                              playWaterDropSound();
+                              onSelectDuck(String(tid));
+                            }}
+                            title={`Select Duck #${String(tid).padStart(2, '0')}`}
+                            className="flex items-center gap-1 pr-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-card)] hover:border-[var(--accent-pond)] overflow-hidden cursor-pointer transition-colors"
+                          >
+                            <img
+                              src={src}
+                              alt={`Duck ${tid}`}
+                              className="w-6 h-6 object-cover bg-stone-800"
+                            />
+                            <span className="text-[9px] font-mono font-bold text-[var(--text-primary)]">
+                              #{String(tid).padStart(2, '0')}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : hasDetections ? (
+            <>
+              {idEvents.length > 0 && (() => {
+                const latest = idEvents[idEvents.length - 1];
+                const meta = getIdEventMeta(latest.type);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playWaterDropSound();
+                      setShowIdEvents(true);
+                    }}
+                    className="mb-1.5 px-2 py-1 rounded-lg border border-[var(--border-color)] bg-[var(--bg-card-subtle)] hover:border-[var(--accent-pond)] flex items-center justify-between gap-2 text-left shrink-0 cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`px-1 py-0.2 rounded text-[8px] font-bold border shrink-0 ${meta.badgeClass}`}>
+                        {meta.label}
+                      </span>
+                      <span className="text-[10px] font-mono font-semibold text-[var(--text-primary)] truncate">
+                        {formatIdList(latest.ids, latest.type)}
+                      </span>
+                    </div>
+                    <span className="text-[9px] font-mono text-[var(--accent-pond)] font-bold shrink-0">
+                      f.{latest.frame_index} &rsaquo;
+                    </span>
+                  </button>
+                );
+              })()}
+              <DetectionGallery
+                ducks={ducks}
+                selectedDuckId={selectedDuckId}
+                onSelectDuck={onSelectDuck}
+                anomalyStatus={anomalyStatus}
+                expectedCount={anomalyStatus.expectedCount}
+              />
+            </>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center py-4 px-4 text-center text-[var(--text-secondary)] bg-[var(--bg-card-subtle)] rounded-xl border border-[var(--border-color)]">
               <div className="w-12 h-12 rounded-2xl bg-[var(--status-normal-bg)] border border-[var(--status-normal-border)] flex items-center justify-center mb-3 shadow-xs">

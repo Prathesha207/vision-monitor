@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: traycount
-Version: 1.3.0
+Version: 1.4.0
 Summary: Ducks / non-ducks on a turning tray: counts, toy IDs, pause while a hand is in the tray, missing toys
 Requires-Python: >=3.10
 Requires-Dist: torch

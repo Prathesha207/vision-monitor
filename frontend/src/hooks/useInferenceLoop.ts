@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import type { StreamSourceType, LogEntry, DuckEntity } from '../types';
+import { useEffect, useRef } from 'react';
+import type { StreamSourceType, LogEntry, DuckEntity, IdEvent } from '../types';
 import { getApiBaseUrl } from '../lib/api';
 import { useInferenceStore } from '../store/inferenceStore';
 import { mapDetectionsToDucks, resetBBoxCache } from '../utils/mlDataMapper';
@@ -53,6 +53,60 @@ export function useInferenceLoop({
   setUptimeSeconds: (val: number) => void;
   setLastCameraFrame?: (frame: string) => void;
 }) {
+  const seenIdEventsRef = useRef<Set<string>>(new Set());
+
+  const processIdEvents = (rawEvents: any) => {
+    if (!Array.isArray(rawEvents) || rawEvents.length === 0) return;
+    rawEvents.forEach((ev: IdEvent) => {
+      if (!ev || !ev.type) return;
+      const ids = Array.isArray(ev.ids) ? ev.ids : [];
+      const sig = `${ev.frame_index}_${ev.type}_${ids.join(',')}`;
+      if (seenIdEventsRef.current.has(sig)) return;
+      seenIdEventsRef.current.add(sig);
+
+      const idList = ids.map((n) => `#${String(n).padStart(2, '0')}`).join(', ');
+      let msg = '';
+      let logLevel: LogEntry['level'] = 'info';
+      let notifyToast = false;
+
+      switch (ev.type) {
+        case 'swapped':
+          msg = `ID Swapped: ${ids.map((n) => `#${String(n).padStart(2, '0')}`).join(' ↔ ')} (Frame ${ev.frame_index})`;
+          notifyToast = true;
+          break;
+        case 'rematched':
+          msg = `IDs Rematched: ${idList || 'ducks'} (Frame ${ev.frame_index})`;
+          notifyToast = true;
+          break;
+        case 'back':
+          msg = `Duck Returned: ${idList} back on tray (Frame ${ev.frame_index})`;
+          logLevel = 'success';
+          notifyToast = true;
+          break;
+        case 'missing':
+          msg = `Duck Missing: ${idList} removed from tray (Frame ${ev.frame_index})`;
+          logLevel = 'warn';
+          break;
+        case 'new':
+          msg = `New Duck ID: ${idList} assigned (Frame ${ev.frame_index})`;
+          notifyToast = true;
+          break;
+        case 'sudden_jump':
+          msg = `Sudden scene jump detected & re-checked (Frame ${ev.frame_index})`;
+          logLevel = 'warn';
+          notifyToast = true;
+          break;
+        default:
+          msg = `ID Event (${ev.type}): ${idList} (Frame ${ev.frame_index})`;
+      }
+
+      addLog(msg, logLevel);
+      if (notifyToast) {
+        showToast('info', msg);
+      }
+    });
+  };
+
   useEffect(() => {
     if (!isRunning) return;
 
@@ -98,6 +152,7 @@ export function useInferenceLoop({
 
               const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
               const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
+              processIdEvents(data.id_events);
               const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
               if (data.status !== "HAND" && !data.hand_detected) {
                 setDucks(incomingDucks);
@@ -167,6 +222,7 @@ export function useInferenceLoop({
 
           const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
           const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
+          processIdEvents(data.id_events);
           const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
 
           if (data.status !== "HAND" && !data.hand_detected) {
@@ -306,6 +362,7 @@ export function useInferenceLoop({
     setFps(0);
     setUptimeSeconds(0);
     setDucks([]);
+    seenIdEventsRef.current.clear();
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
 
@@ -372,6 +429,7 @@ export function useInferenceLoop({
     setFps(0);
     setUptimeSeconds(0);
     setDucks([]);
+    seenIdEventsRef.current.clear();
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
 
@@ -392,6 +450,7 @@ export function useInferenceLoop({
       setFps(0);
       setUptimeSeconds(0);
       setDucks([]);
+      seenIdEventsRef.current.clear();
       useInferenceStore.getState().resetStats();
       resetBBoxCache();
       void startVideoInference();

@@ -338,16 +338,16 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
       // Skip foreign objects and hands
       if (t.event === 'other_present' || idStr.startsWith('other-')) return;
 
-      const cached = lastKnownBBoxes.get(idStr);
+      // Preserve gallery card for tracked session ducks without drawing a stale ghost box on the turning tray
       const isExcess = excessIds.includes(idStr) || excessIds.includes(Number(idStr));
       incomingDucks.push({
         id: idStr,
         species: 'Duck',
         confidence: 0.9,
-        x: cached ? cached.x : -100,
-        y: cached ? cached.y : -100,
-        width: cached ? cached.width : 0,
-        height: cached ? cached.height : 0,
+        x: -100,
+        y: -100,
+        width: 0,
+        height: 0,
         vx: 0,
         vy: 0,
         heading: 0,

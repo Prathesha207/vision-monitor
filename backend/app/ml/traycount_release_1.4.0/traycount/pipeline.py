@@ -108,6 +108,7 @@ class TrayCounter:
         self._rt = rt.Runtime(self.cfg, self.R, float(fps), self.models)
         self._obs = rt.Observer(self.cfg, self.R, self.models)
         self._out, self._t = None, 0
+        self._ev_n = 0                                     # 1.3.1 id_events: runtime events already reported
         if expected_duck_count is None:
             expected_duck_count = self.out_cfg.get("expected_duck_count")
         self._expected_fixed = expected_duck_count
@@ -141,6 +142,12 @@ class TrayCounter:
                                'mask_missing' a toy with NO mask inside another toy's mask (one mask over two toys): ids [the
                                               toy without a mask], other_id the mask it is in, image = that mask's area
           thumbnails           {id: base64 JPEG} template picture of every ID named in the lists above
+          id_events            1.3.1: ID changes on THIS frame (after warm-up), each dict(frame_index, type, ids,
+                               thumbnails {id: base64 JPEG of that toy now, or its template if not seen}). type:
+                               'new' (a toy got a new ID), 'back' (a missing toy is back), 'missing' (taken away),
+                               'swapped' (two IDs swapped toys: one mask had covered both), 'sudden_jump' (many toys
+                               vanished / appeared with no hand: re-checked like a hand moment). Only changes the app
+                               itself makes: a mix-up of two look-alike toys it does not notice is not reported.
           toys                 toys seen on this frame: dict(id, kind 'duck' | 'non_duck', confidence 0..1,
                                center [x, y], outline [[[x, y], ...], ...] full-frame pixels); empty while WARMING / HAND
           min_confidence       the lowest toy confidence on this frame (None if no toy)
@@ -155,6 +162,10 @@ class TrayCounter:
         obs = self._obs(frame)
         t1 = time.perf_counter()
         out = self._rt.frame(frame, t, obs)
+        warm_done = self._warm_ids is not None             # 1.3.1 id_events: only changes after warm-up
+        new_ev, self._ev_n = self._rt.events[self._ev_n:], len(self._rt.events)
+        id_events = [self._id_event(frame, t, e) for e in new_ev] if warm_done else []
+        id_events = [e for e in id_events if e is not None]
         D, s = self.D, self.R["mask_scale"]
         shapes = rt.drop_pieces_on_others(self._rt.outlines(out["vis"], t), D.get("piece_on_other_max", 0),
                                           D.get("piece_neck_px", 0))
@@ -194,7 +205,8 @@ class TrayCounter:
                 excess_ids=ducks_on[len(ducks_on) - max(0, len(ducks_on) - self.expected):] if self.expected is not None
                 else [],
                 other_ids=sorted(x.key for x in on if x.cls != cl["duck"]),
-                mask_anomalies=[dict(a, image=self._crop_b64(frame, a["box"])) for a in self._anom.step(roster, t)])
+                mask_anomalies=[dict(a, image=self._crop_b64(frame, a["box"])) for a in self._anom.step(roster, t)]
+                if self.out_cfg["mask_anomalies"].get("use", True) else [])   # 1.3.1: output.mask_anomalies.use
             reasons = []
             if info["missing_ids"]:
                 reasons.append("missing_duck")
@@ -228,12 +240,46 @@ class TrayCounter:
                     added_ids=info["added_ids"], added_count=len(info["added_ids"]),
                     excess_ids=info["excess_ids"], excess_count=len(info["excess_ids"]), other_ids=info["other_ids"],
                     mask_anomalies=info["mask_anomalies"],
+                    id_events=id_events,
                     thumbnails=thumbs, toys=toys, min_confidence=min(confs) if confs else None,
                     tray=None if out["tray"] is None else out["tray"].round(1).tolist(),
                     tray_clean=bool(out["tray"] is not None and tc is not None and tc <= D["tray_max_concave"]),
                     latency_ms=dict(models=round(1000 * (t1 - t0), 1), total=round(1000 * (t2 - t0), 1)),
                     fps=round(len(self._times) / max(1e-9, sum(self._times)), 2), state=state,
                     paused=state in PAUSED_STATES)
+
+    def _toy_b64(self, frame, t, key):
+        """1.3.1: picture of toy `key` on this frame (template margin around it), else its stored template, else None"""
+        x = next((y for y in self._rt.roster if y.key == key), None)
+        if x is not None and x.visible and not x.missing and x.last_t == t and getattr(x, "poly", None) is not None:
+            O = self.out_cfg
+            x0, y0 = np.floor(x.poly.min(0)).astype(int)
+            x1, y1 = np.ceil(x.poly.max(0)).astype(int)
+            mx, my = int(O["template_margin"] * (x1 - x0)), int(O["template_margin"] * (y1 - y0))
+            b = self._crop_b64(frame, (x0 - mx, y0 - my, x1 + mx, y1 + my))
+            if b:
+                return b
+        return self._tpl[key]["b64"] if key in self._tpl else None
+
+    def _id_event(self, frame, t, ev):
+        """runtime event (t, kind, key) -> 1.3.1 id_events entry"""
+        te, kind, key = ev
+        if kind.startswith("new toy"):
+            typ, ids = "new", [int(key)]
+        elif kind == "back":
+            typ, ids = "back", [int(key)]
+        elif kind == "missing":
+            typ, ids = "missing", [int(key)]
+        elif kind in ("ids swapped", "ids swapped (recheck)"):   # 1.4.0: also runtime.id_recheck (look re-checked after a hand)
+            typ, ids = "swapped", [int(v) for v in str(key).split("<->")]
+        elif kind == "ids rematched":                      # 1.4.0 runtime.return_rematch: toys put back re-matched together;
+            typ = "rematched"                              # key "3->#11, 4->#13": the toy shown as #3 is now #11, ...
+            ids = sorted({int(p.split("->#")[1]) for p in str(key).split(", ") if "->#" in p})
+        elif kind == "sudden jump":
+            typ, ids = "sudden_jump", []
+        else:
+            return None
+        return dict(frame_index=int(te), type=typ, ids=ids, thumbnails={i: self._toy_b64(frame, t, i) for i in ids})
 
     def _make_template(self, frame, x, kind, t):
         """crop around the toy (output.template_margin of its size on each side) -> JPEG in memory (+ file)"""

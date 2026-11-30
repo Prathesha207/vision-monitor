@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { IdEvent } from '../types';
 
 // A single detection box from DuckAnalyzer
 // id is a number (-1 sentinel for unbound/untracked, never null).
@@ -45,6 +46,7 @@ export interface InferenceStats {
   excess_count?: number;
   other_ids: number[];
   reasons: string[];
+  id_events?: IdEvent[];
 
   // Present on every poll response but previously untyped:
   detections: Detection[];
@@ -94,6 +96,7 @@ const initialStats: InferenceStats = {
   reasons: [],
   detections: [],
   thumbnails: [],
+  id_events: [],
   video_width: 0,
   video_height: 0,
   original_filename: null,

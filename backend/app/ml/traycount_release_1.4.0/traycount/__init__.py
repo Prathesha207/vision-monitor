@@ -3,4 +3,4 @@ Single entry point: TrayCounter (see traycount/pipeline.py)."""
 from .pipeline import TrayCounter
 
 __all__ = ["TrayCounter"]
-__version__ = "1.3.0"
+__version__ = "1.4.0"
