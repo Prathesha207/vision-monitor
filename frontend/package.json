@@ -98,7 +98,7 @@
     ],
     "extraResources": [
       {
-        "from": "../duck-monitor-backend/dist/backend",
+        "from": "../backend/dist/backend",
         "to": "backend"
       }
     ],

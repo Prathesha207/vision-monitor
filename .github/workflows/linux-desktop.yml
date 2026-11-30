@@ -5,8 +5,8 @@ on:
   push:
     branches: [main]
     paths:
-      - "duck-monitor-backend/**"
-      - "duck-monitor-frontend/**"
+      - "backend/**"
+      - "frontend/**"
       - ".github/workflows/linux-desktop.yml"
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: duck-monitor-frontend/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install Linux runtime and build dependencies
         run: |
@@ -51,8 +51,8 @@ jobs:
 
       - name: Build bundled backend and Linux desktop artifacts
         run: |
-          chmod +x duck-monitor-backend/build_linux_desktop.sh
-          duck-monitor-backend/build_linux_desktop.sh
+          chmod +x backend/build_linux_desktop.sh
+          backend/build_linux_desktop.sh
 
       - name: Upload Linux installers
         uses: actions/upload-artifact@v4
@@ -61,5 +61,5 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           path: |
-            duck-monitor-frontend/dist_app/*.AppImage
-            duck-monitor-frontend/dist_app/*.deb
+            frontend/dist_app/*.AppImage
+            frontend/dist_app/*.deb
