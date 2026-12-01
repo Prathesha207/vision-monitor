@@ -75,6 +75,7 @@ export function useCameraStatus(
             contrast: activeCamera.contrast ?? prev.contrast,
             autoFocus: activeCamera.auto_focus ?? prev.autoFocus,
             autoExposure: activeCamera.auto_exposure ?? prev.autoExposure,
+            recordingVideoPath: activeCamera.recording_video_path ?? prev.recordingVideoPath ?? '',
             recordingFormat: (activeCamera.recording_format as any) || prev.recordingFormat || 'MP4',
           }));
           if (!silent) {

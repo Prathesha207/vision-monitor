@@ -123,11 +123,10 @@ async def upload_video(
         if is_camera_rec:
             from datetime import datetime
             today = datetime.now().strftime("%Y-%m-%d")
-            from app.core.app_paths import get_desktop_dir
-            desktop = get_desktop_dir()
-            desktop_rec_dir = desktop / "recordings" / today
-            desktop_rec_dir.mkdir(parents=True, exist_ok=True)
-            raw_save_path = str(desktop_rec_dir / video_name)
+            from app.core.app_paths import get_recordings_dir
+            rec_dir = get_recordings_dir() / today
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            raw_save_path = str(rec_dir / video_name)
             browser_video_path = raw_save_path
         elif is_direct_local:
             # DIRECT READING: When running in Desktop EXE / Electron, read directly from the user's hard drive!
@@ -347,21 +346,22 @@ async def _ensure_session_exists(session_id: str):
             return session
 
     try:
-        from app.core.app_paths import get_ml_output_dir, get_desktop_dir
+        from app.core.app_paths import get_ml_output_dir, get_desktop_dir, get_inference_results_base_dir
         base_output_dir = str(get_ml_output_dir())
     except Exception:
         base_output_dir = os.path.join(tempfile.gettempdir(), "duck_monitor_output")
     session_dir = os.path.join(base_output_dir, session_id)
     if not os.path.isdir(session_dir):
         try:
-            desktop = get_desktop_dir()
-            archive_base = desktop / "inference_results"
-            if archive_base.exists():
-                for date_folder in sorted(archive_base.iterdir(), reverse=True):
-                    cand = date_folder / session_id
-                    if cand.is_dir():
-                        session_dir = str(cand)
-                        break
+            for archive_base in (get_inference_results_base_dir(), get_desktop_dir() / "inference_results"):
+                if archive_base.exists():
+                    for date_folder in sorted(archive_base.iterdir(), reverse=True):
+                        cand = date_folder / session_id
+                        if cand.is_dir():
+                            session_dir = str(cand)
+                            break
+                if os.path.isdir(session_dir):
+                    break
         except Exception:
             pass
 
@@ -431,21 +431,22 @@ async def _ensure_session_exists(session_id: str):
             dir_candidates.sort(key=lambda p: 1 if os.path.basename(p).lower().startswith("annotated_") else 0)
             video_file = dir_candidates[0]
 
-    # 5. Check Desktop recordings for camera recordings
+    # 5. Check configured / Desktop recordings for camera recordings
     if not video_file or not os.path.exists(video_file):
         try:
-            from app.core.app_paths import get_desktop_dir
-            desktop = get_desktop_dir()
-            rec_base = desktop / "recordings"
-            if rec_base.exists():
-                for date_folder in sorted(rec_base.iterdir(), reverse=True):
-                    if date_folder.is_dir():
-                        for rec_file in sorted(date_folder.iterdir(), reverse=True):
-                            if rec_file.is_file() and session_id in rec_file.name:
-                                video_file = str(rec_file)
-                                break
-                    if video_file:
-                        break
+            from app.core.app_paths import get_recordings_dir, get_desktop_dir
+            for rec_base in (get_recordings_dir(), get_desktop_dir() / "recordings"):
+                if rec_base.exists():
+                    for date_folder in sorted(rec_base.iterdir(), reverse=True):
+                        if date_folder.is_dir():
+                            for rec_file in sorted(date_folder.iterdir(), reverse=True):
+                                if rec_file.is_file() and session_id in rec_file.name:
+                                    video_file = str(rec_file)
+                                    break
+                        if video_file:
+                            break
+                if video_file:
+                    break
         except Exception:
             pass
 
@@ -710,16 +711,15 @@ async def get_last_frame(session_id: str):
                         if f.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".webm")):
                             potential_videos.append(os.path.join(session_dir, f))
                 try:
-                    from app.core.app_paths import get_desktop_dir
-                    desktop = get_desktop_dir()
-                    archive_base = os.path.join(str(desktop), "inference_results")
-                    if os.path.exists(archive_base):
-                        for today in os.listdir(archive_base):
-                            target = os.path.join(archive_base, today, session_id)
-                            if os.path.exists(target):
-                                for fn in os.listdir(target):
-                                    if fn.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".webm")):
-                                        potential_videos.append(os.path.join(target, fn))
+                    from app.core.app_paths import get_desktop_dir, get_inference_results_base_dir
+                    for archive_base in (str(get_inference_results_base_dir()), os.path.join(str(get_desktop_dir()), "inference_results")):
+                        if os.path.exists(archive_base):
+                            for today in os.listdir(archive_base):
+                                target = os.path.join(archive_base, today, session_id)
+                                if os.path.exists(target):
+                                    for fn in os.listdir(target):
+                                        if fn.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".webm")):
+                                            potential_videos.append(os.path.join(target, fn))
                 except Exception:
                     pass
 

@@ -48,6 +48,7 @@ export interface CameraConfig {
   resolution: '1920x1080' | '1280x720';
   targetFps: number;
   recordingFormat?: 'AVI' | 'MP4' | 'FFV1';
+  recordingVideoPath?: string;
   rotationAngle?: number;
   controlMode?: 'auto' | 'manual';
   exposure: number; // 0 - 100

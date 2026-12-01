@@ -64,6 +64,15 @@ def _apply_camera_control_rules(camera: Camera, explicit_keys: set[str] | None =
         camera.auto_exposure = False
     if camera.auto_focus is None:
         camera.auto_focus = False
+    if isinstance(camera.recording_video_path, str):
+        stripped = camera.recording_video_path.strip()
+        camera.recording_video_path = stripped if stripped else None
+    if isinstance(camera.recording_video_path, str):
+        stripped = camera.recording_video_path.strip()
+        camera.recording_video_path = stripped if stripped else None
+    if isinstance(camera.recording_video_path, str):
+        stripped = camera.recording_video_path.strip()
+        camera.recording_video_path = stripped if stripped else None
 
 
 def create_camera(db: Session, data: CameraCreate):

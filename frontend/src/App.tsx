@@ -987,6 +987,7 @@ export default function App() {
               auto_focus: cfg.autoFocus ?? false,
               auto_exposure: cfg.autoExposure ?? false,
               recording_format: cfg.recordingFormat || 'MP4',
+              recording_video_path: (cfg.recordingVideoPath || '').trim(),
             };
             const savedCamera = cfg.id
               ? await cameraService.updateCamera(cfg.id, payload)
@@ -1007,6 +1008,7 @@ export default function App() {
                 contrast: savedCamera.contrast ?? safeCfg.contrast,
                 autoExposure: Boolean(savedCamera.auto_exposure ?? cfg.autoExposure ?? false),
                 autoFocus: Boolean(savedCamera.auto_focus ?? cfg.autoFocus ?? false),
+                recordingVideoPath: savedCamera.recording_video_path ?? (cfg.recordingVideoPath || '').trim(),
               }));
             }
             // Sync controls directly to hardware & DB
@@ -1072,6 +1074,7 @@ export default function App() {
               contrast: targetConfig.contrast,
               auto_focus: targetConfig.autoFocus ?? false,
               auto_exposure: targetConfig.autoExposure ?? false,
+              recording_video_path: (targetConfig.recordingVideoPath || '').trim(),
               is_enabled: true,
             };
 

@@ -15,6 +15,8 @@ export interface CameraData {
   contrast?: number;
   auto_focus?: boolean;
   auto_exposure?: boolean;
+  recording_video_path?: string;
+  recording_format?: string;
   is_enabled?: boolean;
 }
 
@@ -157,6 +159,27 @@ export const cameraService = {
     } catch {
       return [];
     }
+  },
+
+  async browseFolders(path?: string) {
+    const res = await api.get("/camera/browse-folders", {
+      params: path ? { path } : undefined,
+    });
+    return res.data as {
+      current_path: string;
+      parent_path: string | null;
+      default_path: string;
+      roots: Array<{ label: string; path: string }>;
+      directories: Array<{ name: string; path: string }>;
+    };
+  },
+
+  async createFolder(parentPath: string, name: string) {
+    const res = await api.post("/camera/browse-folders/mkdir", {
+      parent_path: parentPath,
+      name,
+    });
+    return res.data as { status: string; path: string; name: string };
   },
 };
 

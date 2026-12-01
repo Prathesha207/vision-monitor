@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require("electron")
 
 contextBridge.exposeInMainWorld("electronAPI", {
-  selectFolder: () => ipcRenderer.invoke("select-folder"),
+  selectFolder: (defaultPath) => ipcRenderer.invoke("select-folder", defaultPath),
   selectFile: () => ipcRenderer.invoke("select-file"),
   writeLog: (message) => ipcRenderer.invoke("write-log", message),
   // Notify main process about inference state for the close guard dialog

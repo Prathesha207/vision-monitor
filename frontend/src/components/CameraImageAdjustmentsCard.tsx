@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { SlidersHorizontal, RotateCcw, Focus, Sun, Zap, CheckCircle2, Save, Lock, Check, Loader2 } from 'lucide-react';
+import { SlidersHorizontal, RotateCcw, Focus, Sun, Zap, CheckCircle2, Save, Lock, Check, Loader2, FolderOpen, X } from 'lucide-react';
 import { CameraConfig } from '../types';
 import { cameraService } from './service/cameraService';
 import { useInferenceStore } from '../store/inferenceStore';
+import { FolderBrowserModal, pickSystemFolder } from './FolderBrowserModal';
 
 interface CameraImageAdjustmentsCardProps {
   cameraId?: number | string | null;
@@ -41,6 +42,8 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   const [isSavingToDb, setIsSavingToDb] = useState<boolean>(false);
   const [justSaved, setJustSaved] = useState<boolean>(false);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState<boolean>(false);
+  const [isSavingPath, setIsSavingPath] = useState<boolean>(false);
 
   // Network queuing & pacing refs for ultra-smooth responsiveness
   const inFlightRef = useRef(false);
@@ -443,6 +446,52 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
     }
   };
 
+  const persistOutputFolder = async (nextPath: string) => {
+    const cleaned = nextPath.trim();
+    const numericId = typeof (cameraId ?? config?.id) === 'number'
+      ? Number(cameraId ?? config?.id)
+      : (typeof (cameraId ?? config?.id) === 'string' && !Number.isNaN(Number(cameraId ?? config?.id))
+        ? Number(cameraId ?? config?.id)
+        : undefined);
+
+    setIsSavingPath(true);
+    try {
+      if (numericId !== undefined) {
+        await cameraService.updateCamera(numericId, { recording_video_path: cleaned });
+        onUpdateConfig?.({ recordingVideoPath: cleaned });
+      } else {
+        const created = await cameraService.createCamera({
+          name: config?.sourceName || 'OAK Camera',
+          ip_address: config?.ipAddress || undefined,
+          resolution: config?.resolution || '1920x1080',
+          fps: config?.targetFps || 30,
+          control_mode: mode,
+          recording_video_path: cleaned,
+        });
+        onUpdateConfig?.({ id: created?.id ?? config?.id, recordingVideoPath: cleaned });
+      }
+      onShowToast?.(
+        'success',
+        cleaned ? `Save folder set: ${cleaned}` : 'Save folder reset to Desktop default'
+      );
+    } catch (err: any) {
+      const msg = err?.response?.data?.detail || err?.message || 'Failed to update save folder';
+      onShowToast?.('error', msg);
+    } finally {
+      setIsSavingPath(false);
+    }
+  };
+
+  const handleBrowseFolder = async () => {
+    if (controlsLocked || isSavingPath) return;
+    const res = await pickSystemFolder(config?.recordingVideoPath);
+    if (res.picked !== undefined) {
+      await persistOutputFolder(res.picked);
+    } else if (res.needsInAppBrowser) {
+      setFolderBrowserOpen(true);
+    }
+  };
+
   const getSliderStyle = (val: number, min: number, max: number) => {
     const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
     return {
@@ -520,11 +569,10 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
           disabled={controlsLocked}
           onClick={() => handleSwitchMode('auto')}
           title={controlsLocked ? 'Locked while recording' : 'Default steady stream: autofocus and autoexposure hunting are disabled for stable inspection'}
-          className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 select-none disabled:cursor-not-allowed ${
-            mode === 'auto'
+          className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 select-none disabled:cursor-not-allowed ${mode === 'auto'
               ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs'
               : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)] cursor-pointer'
-          }`}
+            }`}
         >
           <Zap className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">Auto (Stream)</span>
@@ -535,15 +583,52 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
           disabled={controlsLocked}
           onClick={() => handleSwitchMode('manual')}
           title={controlsLocked ? 'Locked while recording' : 'Open manual sliders to adjust focus, shutter speed, and sensor gain'}
-          className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 select-none disabled:cursor-not-allowed ${
-            mode === 'manual'
+          className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 select-none disabled:cursor-not-allowed ${mode === 'manual'
               ? 'bg-[var(--btn-primary-bg)] text-[var(--btn-primary-text)] shadow-xs'
               : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)] cursor-pointer'
-          }`}
+            }`}
         >
           <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
           <span className="truncate">Manual</span>
         </button>
+      </div>
+
+      {/* Save Output Folder (Recordings & Inference Results) */}
+      <div className="mt-2.5 p-2 rounded-xl bg-[var(--bg-card-subtle)] border border-[var(--border-color)] flex items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+            Output Folder
+          </div>
+          <div
+            title={config?.recordingVideoPath || 'Default: Desktop/recordings & Desktop/inference_results'}
+            className="text-[10px] font-mono text-[var(--text-primary)] truncate"
+          >
+            {config?.recordingVideoPath?.trim() ? config.recordingVideoPath : 'Default (Desktop)'}
+          </div>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          {config?.recordingVideoPath?.trim() && (
+            <button
+              type="button"
+              disabled={controlsLocked || isSavingPath}
+              onClick={() => persistOutputFolder('')}
+              title="Reset to default Desktop folder"
+              className="p-1.5 rounded-lg border border-[var(--border-color)] text-[var(--text-muted)] hover:text-rose-500 hover:border-rose-400 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={controlsLocked || isSavingPath}
+            onClick={handleBrowseFolder}
+            title={controlsLocked ? 'Locked while recording' : 'Browse folder for recordings and inference results'}
+            className="h-7 px-2 rounded-lg bg-[var(--accent-pond-subtle)] hover:bg-[var(--accent-pond)] text-[var(--accent-pond)] hover:text-white border border-[var(--border-color)] text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {isSavingPath ? <Loader2 className="w-3 h-3 animate-spin" /> : <FolderOpen className="w-3 h-3" />}
+            <span>Browse</span>
+          </button>
+        </div>
       </div>
 
       {/* 3. Conditional Content: Auto (Default Stream) vs Manual Sliders */}
@@ -569,11 +654,10 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
             type="button"
             disabled={controlsLocked || isSavingToDb}
             onClick={handleSaveToDb}
-            className={`w-full h-8 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-              justSaved
+            className={`w-full h-8 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${justSaved
                 ? 'bg-emerald-600 text-white'
                 : 'bg-[var(--btn-primary-bg)] hover:opacity-95 text-[var(--btn-primary-text)]'
-            }`}
+              }`}
           >
             {isSavingToDb ? (
               <>
@@ -730,11 +814,10 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
               type="button"
               disabled={controlsLocked || isSavingToDb}
               onClick={handleSaveToDb}
-              className={`w-full h-8 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                justSaved
+              className={`w-full h-8 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${justSaved
                   ? 'bg-emerald-600 text-white'
                   : 'bg-[var(--btn-primary-bg)] hover:opacity-95 text-[var(--btn-primary-text)]'
-              }`}
+                }`}
             >
               {isSavingToDb ? (
                 <>
@@ -766,6 +849,54 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
           </div>
         </div>
       )}
+
+      {/* Save Output Folder (Recordings & Inference Results) — visible in both Auto & Manual modes */}
+      <div className="mt-3 pt-2.5 border-t border-[var(--border-color)] flex flex-col gap-1.5">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="font-semibold text-[var(--text-secondary)]">Output Folder</span>
+          <span className="text-[9px] font-mono text-[var(--text-muted)]">
+            {config?.recordingVideoPath?.trim() ? 'Custom Path' : 'Desktop Default'}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <div
+            title={config?.recordingVideoPath || 'Default (Desktop/recordings & Desktop/inference_results)'}
+            className="flex-1 min-w-0 h-7 px-2 rounded-lg bg-[var(--bg-card-subtle)] border border-[var(--border-color)] flex items-center text-[10px] font-mono text-[var(--text-primary)]"
+          >
+            <span className="truncate">
+              {config?.recordingVideoPath?.trim() || 'Default (Desktop)'}
+            </span>
+          </div>
+          {config?.recordingVideoPath?.trim() && (
+            <button
+              type="button"
+              disabled={controlsLocked || isSavingPath}
+              onClick={() => persistOutputFolder('')}
+              title="Reset output folder to Desktop default"
+              className="h-7 px-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-card)] text-[var(--text-muted)] hover:text-rose-500 hover:border-rose-400 transition-colors cursor-pointer disabled:opacity-40 shrink-0"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={controlsLocked || isSavingPath}
+            onClick={handleBrowseFolder}
+            title={controlsLocked ? 'Locked while recording' : 'Browse folder for recordings & inference results'}
+            className="h-7 px-2.5 rounded-lg bg-[var(--btn-primary-bg)] hover:opacity-95 text-[var(--btn-primary-text)] text-[11px] font-semibold flex items-center gap-1 transition-all cursor-pointer disabled:opacity-40 shrink-0"
+          >
+            {isSavingPath ? <Loader2 className="w-3 h-3 animate-spin" /> : <FolderOpen className="w-3 h-3" />}
+            <span>Browse</span>
+          </button>
+        </div>
+      </div>
+
+      <FolderBrowserModal
+        isOpen={folderBrowserOpen}
+        initialPath={config?.recordingVideoPath}
+        onClose={() => setFolderBrowserOpen(false)}
+        onSelect={(chosenPath) => persistOutputFolder(chosenPath)}
+      />
     </div>
   );
 };

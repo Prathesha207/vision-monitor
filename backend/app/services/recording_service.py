@@ -31,7 +31,7 @@ import logging
 from fractions import Fraction
 from datetime import datetime
 from typing import Any
-from app.core.app_paths import get_desktop_dir
+from app.core.app_paths import get_recordings_dir
 
 logger = logging.getLogger("recording-service")
 
@@ -85,8 +85,7 @@ class RecordingSession:
     ):
         now = datetime.now()
         if not root_path:
-            desktop = get_desktop_dir()
-            root_path = str(desktop / "recordings")
+            root_path = str(get_recordings_dir())
         folder = os.path.join(root_path, now.strftime("%Y-%m-%d"))
         os.makedirs(folder, exist_ok=True)
 
@@ -460,34 +459,13 @@ class RecordingSession:
 
 
 def _get_default_recording_path() -> str:
-    desktop = get_desktop_dir()
-    return str(desktop / "recordings")
+    return str(get_recordings_dir())
 
 
 def _resolve_recording_path(root_path: str | None = None) -> str:
     if root_path:
         return root_path
-    try:
-        from app.core.database import SessionLocal
-        from app.models.camera_model import Camera
-
-        db = SessionLocal()
-        try:
-            camera    = db.query(Camera).first()
-            inference = None
-            mode = getattr(inference, "mode", None) or "production"
-            path = (
-                getattr(camera, "recording_video_testing_path", None)
-                if mode == "testing"
-                else None
-            ) or getattr(camera, "recording_video_path", None)
-            default_path = _get_default_recording_path()
-            return path or default_path
-        finally:
-            db.close()
-    except Exception as e:
-        logger.warning(f"[RECORD] Could not resolve path from DB: {e}")
-        return _get_default_recording_path()
+    return _get_default_recording_path()
 
 
 def start_recording(

@@ -87,11 +87,64 @@ DATABASE_PATH = APP_DIR / "duck_monitor.db"
 from datetime import datetime
 
 
+def get_configured_output_base_dir() -> Path | None:
+    """Return the user-configured output root directory from the active camera DB record, if set."""
+    try:
+        from app.core.database import SessionLocal
+        from app.services import camera_service
+
+        db = SessionLocal()
+        try:
+            camera = camera_service.get_camera_config(db)
+            raw_path = getattr(camera, "recording_video_path", None) if camera else None
+        finally:
+            db.close()
+
+        if isinstance(raw_path, str):
+            cleaned = raw_path.strip()
+            if cleaned:
+                candidate = Path(cleaned).expanduser()
+                candidate.mkdir(parents=True, exist_ok=True)
+                return candidate
+    except Exception:
+        pass
+    return None
+
+
+def get_recordings_dir() -> Path:
+    """Return the root directory for camera recordings (custom folder/recordings or Desktop/recordings)."""
+    custom = get_configured_output_base_dir()
+    if custom is not None:
+        out = custom if custom.name.lower() == "recordings" else (custom / "recordings")
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            return out
+        except Exception:
+            pass
+    out = get_desktop_dir() / "recordings"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def get_inference_results_base_dir() -> Path:
+    """Return the root directory for inference results (custom folder/inference_results or Desktop/inference_results)."""
+    custom = get_configured_output_base_dir()
+    if custom is not None:
+        out = custom if custom.name.lower() == "inference_results" else (custom / "inference_results")
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            return out
+        except Exception:
+            pass
+    out = get_desktop_dir() / "inference_results"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def get_ml_output_dir() -> Path:
-    """Return the output directory for ML inference sessions (videos, thumbnails, results.json) directly on Desktop."""
-    desktop = get_desktop_dir()
+    """Return the output directory for ML inference sessions (videos, thumbnails, results.json)."""
     today_str = datetime.now().strftime("%Y-%m-%d")
-    out = desktop / "inference_results" / today_str
+    out = get_inference_results_base_dir() / today_str
     out.mkdir(parents=True, exist_ok=True)
     return out
 

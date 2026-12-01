@@ -1090,13 +1090,10 @@ class VideoInferenceService:
         without blocking the GPU lock or delaying new inference runs."""
         def _do_archive():
             try:
-                from datetime import datetime
                 import shutil
-                from app.core.app_paths import get_desktop_dir
+                from app.core.app_paths import get_ml_output_dir
 
-                desktop = get_desktop_dir()
-                today_str = datetime.now().strftime("%Y-%m-%d")
-                archive_dir = os.path.join(str(desktop), "inference_results", today_str, session_id)
+                archive_dir = os.path.join(str(get_ml_output_dir()), session_id)
                 os.makedirs(archive_dir, exist_ok=True)
 
                 if os.path.abspath(session_dir) != os.path.abspath(archive_dir):

@@ -12,9 +12,12 @@ import {
   AlertCircle,
   Radio,
   Lock,
+  FolderOpen,
+  X,
 } from 'lucide-react';
 import { playWaterDropSound } from '../utils/audio';
 import { Modal, Button } from './ui';
+import { FolderBrowserModal, pickSystemFolder } from './FolderBrowserModal';
 import { cameraService, type CameraData } from './service/cameraService';
 
 interface CameraSettingsModalProps {
@@ -42,6 +45,7 @@ interface SavedCameraRow {
   auto_exposure?: boolean;
   auto_focus?: boolean;
   recording_format?: string;
+  recording_video_path?: string;
   rotation_angle?: number;
 }
 
@@ -86,6 +90,17 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
   const [newType, setNewType] = useState<'usb' | 'ip'>('usb');
   const [newIp, setNewIp] = useState('');
   const [detectedUsb, setDetectedUsb] = useState<HwDevice | null>(null);
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
+
+  const handleBrowseSaveFolder = async () => {
+    playWaterDropSound();
+    const res = await pickSystemFolder(localConfig.recordingVideoPath);
+    if (res.picked !== undefined) {
+      setLocalConfig((prev) => ({ ...prev, recordingVideoPath: res.picked }));
+    } else if (res.needsInAppBrowser) {
+      setFolderBrowserOpen(true);
+    }
+  };
 
   const onReconnectRef = useRef(onReconnect);
   onReconnectRef.current = onReconnect;
@@ -119,6 +134,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
             autoFocus: typeof matched.auto_focus === 'boolean' ? matched.auto_focus : false,
             autoExposure: typeof matched.auto_exposure === 'boolean' ? matched.auto_exposure : false,
             recordingFormat: matched.recording_format || prev.recordingFormat || 'MP4',
+            recordingVideoPath: matched.recording_video_path ?? prev.recordingVideoPath ?? '',
           }));
           if (matched.id) {
             setActiveCameraId(matched.id);
@@ -218,6 +234,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
       contrast: typeof row.contrast === 'number' ? row.contrast : (localConfig.contrast ?? 50),
       autoFocus: typeof row.auto_focus === 'boolean' ? row.auto_focus : false,
       autoExposure: typeof row.auto_exposure === 'boolean' ? row.auto_exposure : false,
+      recordingVideoPath: row.recording_video_path ?? localConfig.recordingVideoPath ?? '',
       connected: true,
     };
     setLocalConfig(updated);
@@ -244,8 +261,8 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
       setSavedCameras((prev) => prev.filter((c) => c.id !== row.id));
       if (activeCameraId === row.id) {
         setActiveCameraId(null);
-        try { await cameraService.stopStream(); } catch {}
-        try { await cameraService.stop(); } catch {}
+        try { await cameraService.stopStream(); } catch { }
+        try { await cameraService.stop(); } catch { }
       }
       if (errorCameraId === row.id) {
         setErrorCameraId(null);
@@ -457,7 +474,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-bold text-[var(--text-secondary)]">Recording Video Format</span>
                     <span className="text-[10px] font-semibold text-[var(--accent-pond)]">
-                      {(localConfig.recordingFormat || 'MP4') === 'MP4' 
+                      {(localConfig.recordingFormat || 'MP4') === 'MP4'
                         ? 'MP4 container • H.264 web/universal codec'
                         : (localConfig.recordingFormat || 'MP4') === 'AVI'
                           ? 'AVI container • MJPEG analytical codec'
@@ -490,6 +507,57 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                       );
                     })}
                   </div>
+                </div>
+
+                {/* Output Folder Path (Recordings & Inference Results) */}
+                <div className="sm:col-span-2 space-y-1.5 pt-1.5 border-t border-[var(--border-color)]/60">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold text-[var(--text-secondary)]">
+                      Save Folder (Recordings &amp; Inference Results)
+                    </span>
+                    <span className="text-[10px] text-[var(--text-muted)] font-mono truncate max-w-[200px]">
+                      {localConfig.recordingVideoPath ? 'Custom Path' : 'Default (Desktop)'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      disabled={isRecording}
+                      value={localConfig.recordingVideoPath || ''}
+                      onChange={(e) => setLocalConfig({ ...localConfig, recordingVideoPath: e.target.value })}
+                      placeholder="Default: Desktop/recordings & Desktop/inference_results"
+                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg text-[11px] font-mono bg-[var(--bg-card)] border border-[var(--border-color)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-pond)] disabled:opacity-50"
+                    />
+                    {localConfig.recordingVideoPath && (
+                      <button
+                        type="button"
+                        disabled={isRecording}
+                        onClick={() => {
+                          playWaterDropSound();
+                          setLocalConfig({ ...localConfig, recordingVideoPath: '' });
+                        }}
+                        title="Reset to default Desktop folder"
+                        className="h-8 px-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-card)] text-[var(--text-muted)] hover:text-rose-500 hover:border-rose-400 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isRecording}
+                      onClick={handleBrowseSaveFolder}
+                      title="Browse output folder"
+                      className="h-8 px-2.5 rounded-lg bg-[var(--accent-pond)] hover:opacity-95 text-white text-[11px] font-bold flex items-center gap-1.5 shrink-0 shadow-xs cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>Browse</span>
+                    </button>
+                  </div>
+                  {localConfig.recordingVideoPath?.trim() && (
+                    <div className="text-[9px] font-mono text-[var(--accent-pond)] truncate px-0.5">
+                      Saves to: {localConfig.recordingVideoPath.trim()}/recordings &amp; .../inference_results
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -867,11 +935,10 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                       playWaterDropSound();
                       setLocalConfig({ ...localConfig, autoFocus: !localConfig.autoFocus, controlMode: 'manual' });
                     }}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                      localConfig.autoFocus
-                        ? 'bg-[var(--btn-primary-bg)] hover:bg-[var(--btn-primary-hover)] text-white shadow-xs'
-                        : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
-                    }`}
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${localConfig.autoFocus
+                      ? 'bg-[var(--btn-primary-bg)] hover:bg-[var(--btn-primary-hover)] text-white shadow-xs'
+                      : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
+                      }`}
                   >
                     {localConfig.autoFocus ? 'AUTO (AF)' : 'MANUAL'}
                   </button>
@@ -915,11 +982,10 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                       playWaterDropSound();
                       setLocalConfig({ ...localConfig, autoExposure: !localConfig.autoExposure, controlMode: 'manual' });
                     }}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                      localConfig.autoExposure
-                        ? 'bg-[var(--accent-pond)] text-white shadow-xs'
-                        : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
-                    }`}
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${localConfig.autoExposure
+                      ? 'bg-[var(--accent-pond)] text-white shadow-xs'
+                      : 'bg-[var(--btn-secondary-bg)] text-[var(--text-secondary)] border border-[var(--border-color)]'
+                      }`}
                   >
                     {localConfig.autoExposure ? 'AUTO (AE)' : 'MANUAL'}
                   </button>
@@ -1026,6 +1092,13 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
           </div>
         )}
       </div>
+
+      <FolderBrowserModal
+        isOpen={folderBrowserOpen}
+        initialPath={localConfig.recordingVideoPath}
+        onClose={() => setFolderBrowserOpen(false)}
+        onSelect={(pickedPath) => setLocalConfig((prev) => ({ ...prev, recordingVideoPath: pickedPath }))}
+      />
     </Modal>
   );
 };

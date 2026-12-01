@@ -587,10 +587,14 @@ ipcMain.on("set-inference-running", (_event, running) => {
   isInferenceRunning = !!running
 })
 
-ipcMain.handle("select-folder", async () => {
-  const result = await dialog.showOpenDialog({
-    properties: ["openDirectory"],
-  })
+ipcMain.handle("select-folder", async (_event, defaultPath) => {
+  const options = {
+    properties: ["openDirectory", "createDirectory"],
+  }
+  if (defaultPath && typeof defaultPath === "string" && fs.existsSync(defaultPath)) {
+    options.defaultPath = defaultPath
+  }
+  const result = await dialog.showOpenDialog(options)
 
   if (result.canceled) return null
   return result.filePaths[0]
