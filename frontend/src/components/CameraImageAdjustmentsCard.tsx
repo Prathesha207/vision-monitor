@@ -74,7 +74,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
     if (config) {
       if (typeof config.exposure === 'number') setExposure(normalizeExposureMs(config.exposure, 16));
       if (typeof config.gain === 'number') setGain(config.gain);
-      if (typeof config.focus === 'number') setFocus(config.focus > 0 ? config.focus : 120);
+      if (typeof config.focus === 'number') setFocus(config.focus >= 0 ? config.focus : 120);
       if (typeof config.brightness === 'number') setBrightness(config.brightness);
       if (typeof config.contrast === 'number') setContrast(config.contrast);
       if (config.controlMode) setMode(config.controlMode);
@@ -179,29 +179,24 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       });
 
       setSyncStatus('adjusting');
-      try {
-        await cameraService.resetCameraControls();
-        setSyncStatus('synced');
-      } catch {
-        scheduleDispatch({
-          reset: true,
-          control_mode: 'auto',
-          exposure: defaultExp,
-          gain: defaultGain,
-          focus: defaultFocus,
-          brightness: defaultB,
-          contrast: defaultC,
-          auto_exposure: false,
-          auto_focus: false,
-        });
-      }
+      await dispatchToBackend({
+        control_mode: 'auto',
+        exposure: defaultExp,
+        gain: defaultGain,
+        focus: defaultFocus,
+        brightness: defaultB,
+        contrast: defaultC,
+        auto_exposure: false,
+        auto_focus: false,
+      });
     } else {
+      const safeFocus = focus >= 0 ? focus : 120;
       // Immediately apply current manual slider values to hardware
       scheduleDispatch({
         control_mode: 'manual',
         exposure,
         gain,
-        focus,
+        focus: safeFocus,
         brightness,
         contrast,
         auto_exposure: false,
@@ -213,6 +208,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   // Handler: Change Exposure
   const handleExposureChange = (newExp: number) => {
     if (controlsLocked) return;
+    const safeFocus = focus >= 0 ? focus : 120;
     setExposure(newExp);
     setHasUnsavedChanges(true);
     setJustSaved(false);
@@ -221,7 +217,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       control_mode: 'manual',
       exposure: newExp,
       gain,
-      focus: focus > 0 ? focus : 120,
+      focus: safeFocus,
       brightness,
       contrast,
       auto_exposure: false,
@@ -232,6 +228,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   // Handler: Change Gain (Sensor ISO)
   const handleGainChange = (newGain: number) => {
     if (controlsLocked) return;
+    const safeFocus = focus >= 0 ? focus : 120;
     setGain(newGain);
     setHasUnsavedChanges(true);
     setJustSaved(false);
@@ -240,7 +237,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       control_mode: 'manual',
       exposure,
       gain: newGain,
-      focus: focus > 0 ? focus : 120,
+      focus: safeFocus,
       brightness,
       contrast,
       auto_exposure: false,
@@ -251,8 +248,8 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   // Handler: Change Focus (Lens Position)
   const handleFocusChange = (newFocus: number) => {
     if (controlsLocked) return;
-    const safeFocus = newFocus > 0 ? newFocus : 120;
-    setFocus(newFocus);
+    const safeFocus = newFocus >= 0 ? newFocus : 120;
+    setFocus(safeFocus);
     setHasUnsavedChanges(true);
     setJustSaved(false);
     onUpdateConfig?.({ focus: safeFocus, controlMode: 'manual' });
@@ -271,6 +268,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   // Handler: Change Brightness
   const handleBrightnessChange = (newB: number) => {
     if (controlsLocked) return;
+    const safeFocus = focus >= 0 ? focus : 120;
     setBrightness(newB);
     setHasUnsavedChanges(true);
     setJustSaved(false);
@@ -279,7 +277,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       control_mode: 'manual',
       exposure,
       gain,
-      focus: focus > 0 ? focus : 120,
+      focus: safeFocus,
       brightness: newB,
       contrast,
       auto_exposure: false,
@@ -290,6 +288,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
   // Handler: Change Contrast
   const handleContrastChange = (newC: number) => {
     if (controlsLocked) return;
+    const safeFocus = focus >= 0 ? focus : 120;
     setContrast(newC);
     setHasUnsavedChanges(true);
     setJustSaved(false);
@@ -298,7 +297,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
       control_mode: 'manual',
       exposure,
       gain,
-      focus: focus > 0 ? focus : 120,
+      focus: safeFocus,
       brightness,
       contrast: newC,
       auto_exposure: false,
@@ -317,30 +316,50 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
           ? Number(cameraId ?? config?.id)
           : undefined);
 
+      const safeFocus = focus >= 0 ? focus : 120;
       const res = await cameraService.saveCameraControls({
         camera_id: numericId,
         control_mode: mode,
         exposure: mode === 'auto' ? 16 : exposure,
         gain: mode === 'auto' ? 400 : gain,
-        focus: mode === 'auto' ? 120 : (focus > 0 ? focus : 120),
+        focus: mode === 'auto' ? 120 : safeFocus,
         brightness: mode === 'auto' ? 0 : brightness,
         contrast: mode === 'auto' ? 50 : contrast,
         auto_exposure: false,
         auto_focus: false,
       });
 
+      if (res?.status === 'error') {
+        throw new Error(res?.message || 'Failed to save camera settings');
+      }
+
       const saved = res?.settings;
+      const resolvedMode: 'auto' | 'manual' =
+        saved?.control_mode === 'auto' || saved?.control_mode === 'manual' ? saved.control_mode : mode;
+      const resolvedExp = normalizeExposureMs(saved?.exposure, resolvedMode === 'auto' ? 16 : exposure);
+      const resolvedGain = typeof saved?.gain === 'number' ? saved.gain : (resolvedMode === 'auto' ? 400 : gain);
+      const resolvedFocus = typeof saved?.focus === 'number' && saved.focus >= 0 ? saved.focus : (resolvedMode === 'auto' ? 120 : safeFocus);
+      const resolvedB = typeof saved?.brightness === 'number' ? saved.brightness : (resolvedMode === 'auto' ? 0 : brightness);
+      const resolvedC = typeof saved?.contrast === 'number' ? saved.contrast : (resolvedMode === 'auto' ? 50 : contrast);
+
+      setMode(resolvedMode);
+      setExposure(resolvedExp);
+      setGain(resolvedGain);
+      setFocus(resolvedFocus);
+      setBrightness(resolvedB);
+      setContrast(resolvedC);
+
       onUpdateConfig?.({
         id: res?.camera_id ?? config?.id,
-        controlMode: (saved?.control_mode as 'auto' | 'manual') ?? mode,
-        exposure: normalizeExposureMs(saved?.exposure, mode === 'auto' ? 16 : exposure),
-        gain: typeof saved?.gain === 'number' ? saved.gain : (mode === 'auto' ? 400 : gain),
-        iso: typeof saved?.gain === 'number' ? saved.gain : (mode === 'auto' ? 400 : gain),
-        focus: typeof saved?.focus === 'number' && saved.focus > 0 ? saved.focus : (mode === 'auto' ? 120 : (focus > 0 ? focus : 120)),
-        brightness: typeof saved?.brightness === 'number' ? saved.brightness : (mode === 'auto' ? 0 : brightness),
-        contrast: typeof saved?.contrast === 'number' ? saved.contrast : (mode === 'auto' ? 50 : contrast),
-        autoExposure: false,
-        autoFocus: false,
+        controlMode: resolvedMode,
+        exposure: resolvedExp,
+        gain: resolvedGain,
+        iso: resolvedGain,
+        focus: resolvedFocus,
+        brightness: resolvedB,
+        contrast: resolvedC,
+        autoExposure: Boolean(saved?.auto_exposure ?? false),
+        autoFocus: Boolean(saved?.auto_focus ?? false),
       });
 
       setHasUnsavedChanges(false);
@@ -356,54 +375,71 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
     }
   };
 
-  // Reset to Calibrated Default Values
   // Reset to saved database settings
   const handleResetDefaults = async () => {
     if (controlsLocked) return;
-    const savedExp = normalizeExposureMs(config?.exposure, 16);
-    const savedGain = typeof config?.gain === 'number' ? config.gain : 400;
-    const savedFocus = typeof config?.focus === 'number' && config.focus > 0 ? config.focus : 120;
-    const savedB = typeof config?.brightness === 'number' ? config.brightness : 0;
-    const savedC = typeof config?.contrast === 'number' ? config.contrast : 50;
-    const savedMode = config?.controlMode || 'manual';
+    if (throttleTimerRef.current) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    pendingUpdateRef.current = null;
 
-    setExposure(savedExp);
-    setGain(savedGain);
-    setFocus(savedFocus);
-    setBrightness(savedB);
-    setContrast(savedC);
-    setMode(savedMode);
-    setHasUnsavedChanges(false);
-    setJustSaved(false);
-
-    onUpdateConfig?.({
-      exposure: savedExp,
-      gain: savedGain,
-      iso: savedGain,
-      focus: savedFocus,
-      brightness: savedB,
-      contrast: savedC,
-      controlMode: savedMode,
-      autoExposure: savedMode === 'auto',
-      autoFocus: savedMode === 'auto',
-    });
+    const numericId = typeof (cameraId ?? config?.id) === 'number'
+      ? Number(cameraId ?? config?.id)
+      : (typeof (cameraId ?? config?.id) === 'string' && !Number.isNaN(Number(cameraId ?? config?.id))
+        ? Number(cameraId ?? config?.id)
+        : undefined);
 
     setSyncStatus('adjusting');
     try {
-      await cameraService.resetCameraControls();
-      setSyncStatus('synced');
-    } catch {
-      scheduleDispatch({
-        reset: true,
-        control_mode: savedMode,
+      const res = await cameraService.resetCameraControls(numericId);
+      if (res?.status === 'error') {
+        throw new Error(res?.message || 'Failed to reset camera settings');
+      }
+
+      const saved = res?.settings;
+      const savedMode: 'auto' | 'manual' =
+        saved?.control_mode === 'auto' || saved?.control_mode === 'manual'
+          ? saved.control_mode
+          : (config?.controlMode || 'manual');
+      const savedExp = normalizeExposureMs(saved?.exposure ?? config?.exposure, 16);
+      const savedGain = typeof saved?.gain === 'number' ? saved.gain : (typeof config?.gain === 'number' ? config.gain : 400);
+      const savedFocus = typeof saved?.focus === 'number' && saved.focus >= 0
+        ? saved.focus
+        : (typeof config?.focus === 'number' && config.focus >= 0 ? config.focus : 120);
+      const savedB = typeof saved?.brightness === 'number' ? saved.brightness : (typeof config?.brightness === 'number' ? config.brightness : 0);
+      const savedC = typeof saved?.contrast === 'number' ? saved.contrast : (typeof config?.contrast === 'number' ? config.contrast : 50);
+      const savedAE = typeof saved?.auto_exposure === 'boolean' ? saved.auto_exposure : Boolean(config?.autoExposure);
+      const savedAF = typeof saved?.auto_focus === 'boolean' ? saved.auto_focus : Boolean(config?.autoFocus);
+
+      setMode(savedMode);
+      setExposure(savedExp);
+      setGain(savedGain);
+      setFocus(savedFocus);
+      setBrightness(savedB);
+      setContrast(savedC);
+      setHasUnsavedChanges(false);
+      setJustSaved(false);
+
+      onUpdateConfig?.({
+        id: res?.camera_id ?? config?.id,
+        controlMode: savedMode,
         exposure: savedExp,
         gain: savedGain,
+        iso: savedGain,
         focus: savedFocus,
         brightness: savedB,
         contrast: savedC,
-        auto_exposure: savedMode === 'auto',
-        auto_focus: savedMode === 'auto',
+        autoExposure: savedAE,
+        autoFocus: savedAF,
       });
+
+      setSyncStatus('synced');
+      onShowToast?.('success', 'Camera settings reset to saved values');
+    } catch (err: any) {
+      setSyncStatus('synced');
+      const msg = err?.response?.data?.detail || err?.response?.data?.message || err?.message || 'Failed to reset camera settings';
+      onShowToast?.('error', msg);
     }
   };
 
@@ -458,7 +494,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
               type="button"
               disabled={controlsLocked}
               onClick={handleResetDefaults}
-              title={controlsLocked ? 'Locked while recording' : 'Reset sliders to default calibration'}
+              title={controlsLocked ? 'Locked while recording' : 'Reset to saved camera settings'}
               className="p-1 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--btn-secondary-hover)] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3.5 h-3.5" />

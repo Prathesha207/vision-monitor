@@ -405,8 +405,8 @@ def save_camera_controls(body: Optional[CameraControlsRequest] = Body(default=No
 
 
 @router.post("/controls/reset")
-def reset_camera_controls():
-    """Real Camera Hardware Reset — restores calibrated steady stream defaults.
+def reset_camera_controls(body: Optional[CameraControlsRequest] = Body(default=None)):
+    """Real Camera Hardware Reset — restores saved database camera settings (or steady defaults).
     Blocked while recording is active.
     """
     if oak_camera_service.is_recording_active():
@@ -415,7 +415,7 @@ def reset_camera_controls():
             detail="Camera controls are locked while recording is active",
         )
     try:
-        result = oak_camera_service.reset_controls()
+        result = oak_camera_service.reset_controls(camera_id=body.camera_id if body else None)
         if result.get("locked"):
             raise HTTPException(status_code=409, detail=result.get("message", "Locked while recording"))
         return result
@@ -448,7 +448,7 @@ def update_controls(
     try:
         is_reset = (body.reset if body and body.reset is not None else reset)
         if is_reset:
-            result = oak_camera_service.reset_controls()
+            result = oak_camera_service.reset_controls(camera_id=body.camera_id if body else None)
             if result.get("locked"):
                 raise HTTPException(status_code=409, detail=result.get("message", "Locked while recording"))
             return result

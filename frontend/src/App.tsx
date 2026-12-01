@@ -958,7 +958,9 @@ export default function App() {
         config={camera.effectiveCameraConfig}
         isRecording={recording.isRecording || recording.isSaving}
         onSaveConfig={async (cfg) => {
-          const safeFocus = (typeof cfg.focus === 'number' && cfg.focus > 0) ? cfg.focus : 120;
+          const prevFps = camera.effectiveCameraConfig.targetFps;
+          const prevRes = camera.effectiveCameraConfig.resolution;
+          const safeFocus = (typeof cfg.focus === 'number' && cfg.focus >= 0) ? cfg.focus : 120;
           const safeCfg: typeof cfg = { ...cfg, focus: safeFocus };
           camera.setCameraConfig(safeCfg);
           try {
@@ -981,30 +983,47 @@ export default function App() {
             const savedCamera = cfg.id
               ? await cameraService.updateCamera(cfg.id, payload)
               : await cameraService.createCamera(payload);
+            const resolvedId = savedCamera?.id || cfg.id;
+            const resolvedMode = (savedCamera?.control_mode as 'auto' | 'manual') || cfg.controlMode || 'manual';
             if (savedCamera && savedCamera.id) {
-              camera.setCameraConfig((prev) => ({ ...prev, ...safeCfg, id: savedCamera.id }));
+              camera.setCameraConfig((prev) => ({
+                ...prev,
+                ...safeCfg,
+                id: savedCamera.id,
+                controlMode: resolvedMode,
+                exposure: savedCamera.exposure ?? safeCfg.exposure,
+                gain: savedCamera.gain ?? safeCfg.gain,
+                iso: savedCamera.gain ?? safeCfg.iso,
+                focus: typeof savedCamera.focus === 'number' ? savedCamera.focus : safeFocus,
+                brightness: savedCamera.brightness ?? safeCfg.brightness,
+                contrast: savedCamera.contrast ?? safeCfg.contrast,
+                autoExposure: Boolean(savedCamera.auto_exposure ?? cfg.autoExposure ?? false),
+                autoFocus: Boolean(savedCamera.auto_focus ?? cfg.autoFocus ?? false),
+              }));
             }
             // Sync controls directly to hardware & DB
             await cameraService.saveCameraControls({
-              camera_id: savedCamera?.id || cfg.id,
-              control_mode: cfg.controlMode || 'manual',
-              exposure: cfg.exposure ?? 16,
-              gain: cfg.iso ?? cfg.gain ?? 400,
-              focus: safeFocus,
-              brightness: cfg.brightness ?? 0,
-              contrast: cfg.contrast ?? 50,
-              auto_exposure: cfg.autoExposure ?? false,
-              auto_focus: cfg.autoFocus ?? false,
-            }).catch(() => {});
+              camera_id: resolvedId,
+              control_mode: resolvedMode,
+              exposure: savedCamera?.exposure ?? cfg.exposure ?? 16,
+              gain: savedCamera?.gain ?? cfg.iso ?? cfg.gain ?? 400,
+              focus: typeof savedCamera?.focus === 'number' ? savedCamera.focus : safeFocus,
+              brightness: savedCamera?.brightness ?? cfg.brightness ?? 0,
+              contrast: savedCamera?.contrast ?? cfg.contrast ?? 50,
+              auto_exposure: Boolean(savedCamera?.auto_exposure ?? cfg.autoExposure ?? false),
+              auto_focus: Boolean(savedCamera?.auto_focus ?? cfg.autoFocus ?? false),
+            }).catch((err) => {
+              console.warn('Hardware control sync skipped or failed after DB save:', err);
+            });
             // If resolution or targetFps changed while streaming, rebuild camera pipeline with new settings
-            const fpsChanged = cfg.targetFps && cfg.targetFps !== camera.effectiveCameraConfig.targetFps;
-            const resChanged = cfg.resolution && cfg.resolution !== camera.effectiveCameraConfig.resolution;
+            const fpsChanged = Boolean(cfg.targetFps && cfg.targetFps !== prevFps);
+            const resChanged = Boolean(cfg.resolution && cfg.resolution !== prevRes);
             if ((fpsChanged || resChanged) && camera.isStreaming) {
               try {
                 await cameraService.stopStream();
                 await cameraService.stop();
                 await cameraService.start({
-                  camera_id: savedCamera?.id || cfg.id,
+                  camera_id: resolvedId,
                   ip_address: cfg.ipAddress || undefined,
                 });
                 if (camera.startCameraStream) {
@@ -1043,8 +1062,8 @@ export default function App() {
               focus: targetConfig.focus,
               brightness: targetConfig.brightness,
               contrast: targetConfig.contrast,
-              auto_focus: targetConfig.autoFocus,
-              auto_exposure: targetConfig.autoExposure ?? true,
+              auto_focus: targetConfig.autoFocus ?? false,
+              auto_exposure: targetConfig.autoExposure ?? false,
               is_enabled: true,
             };
 

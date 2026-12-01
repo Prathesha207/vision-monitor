@@ -163,9 +163,24 @@ export const useCameraSystemStore = create<StoreState>()(
 
             setBulkControls: (values) => set({ ...values }),
 
-            resetControls: () => {
+            resetControls: async () => {
+                try {
+                    const res = await cameraService.resetCameraControls(get().camera?.id);
+                    const s = res?.settings;
+                    if (s) {
+                        set({
+                            exposure: typeof s.exposure === "number" ? s.exposure : DEFAULT_CONTROLS.exposure,
+                            gain: typeof s.gain === "number" ? s.gain : DEFAULT_CONTROLS.gain,
+                            focus: typeof s.focus === "number" ? s.focus : DEFAULT_CONTROLS.focus,
+                            brightness: typeof s.brightness === "number" ? s.brightness : DEFAULT_CONTROLS.brightness,
+                            contrast: typeof s.contrast === "number" ? s.contrast : DEFAULT_CONTROLS.contrast,
+                        });
+                        return;
+                    }
+                } catch {
+                    // Fallback to calibrated defaults below
+                }
                 set({ ...DEFAULT_CONTROLS });
-                cameraService.resetCameraControls().catch(() => {});
             },
 
             /* ================= MODE & TESTING PATHS ================= */

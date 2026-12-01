@@ -163,8 +163,11 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     });
   };
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
     if (!isOpen) {
+      wasOpenRef.current = false;
       setNewName('');
       setNewIp('');
       setDetectedUsb(null);
@@ -172,18 +175,25 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
       setErrorCameraId(null);
       return;
     }
-    setLocalConfig({
-      ...config,
-      targetFps: config.targetFps || 30,
-      focus: (typeof config.focus === 'number' && config.focus > 0) ? config.focus : 120,
-    });
+
     if (config.connected && config.id) {
       setActiveCameraId(typeof config.id === 'number' ? config.id : parseInt(String(config.id), 10) || null);
     } else {
       setActiveCameraId(null);
     }
-    refreshAll();
-    scanUsbDevices();
+
+    // Only hydrate localConfig & refresh device list when transitioning closed -> open
+    // so background health polls do not wipe in-progress modal edits.
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setLocalConfig({
+        ...config,
+        targetFps: config.targetFps || 30,
+        focus: (typeof config.focus === 'number' && config.focus >= 0) ? config.focus : 120,
+      });
+      refreshAll();
+      scanUsbDevices();
+    }
   }, [isOpen, config.connected, config.id, refreshAll, scanUsbDevices, config]);
 
   // Connect to a SAVED camera row
@@ -286,6 +296,15 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
         id: saved?.id,
         sourceName: name,
         ipAddress,
+        controlMode: (saved?.control_mode as 'auto' | 'manual') ?? 'auto',
+        exposure: typeof saved?.exposure === 'number' ? saved.exposure : 16,
+        gain: typeof saved?.gain === 'number' ? saved.gain : 400,
+        iso: typeof saved?.gain === 'number' ? saved.gain : 400,
+        focus: typeof saved?.focus === 'number' && saved.focus >= 0 ? saved.focus : 120,
+        brightness: typeof saved?.brightness === 'number' ? saved.brightness : 0,
+        contrast: typeof saved?.contrast === 'number' ? saved.contrast : 50,
+        autoExposure: Boolean(saved?.auto_exposure ?? false),
+        autoFocus: Boolean(saved?.auto_focus ?? false),
         connected: true,
       };
       setLocalConfig(updated);
@@ -308,7 +327,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
     playWaterDropSound();
     const finalConfig: CameraConfig = {
       ...localConfig,
-      focus: (typeof localConfig.focus === 'number' && localConfig.focus > 0) ? localConfig.focus : 120,
+      focus: (typeof localConfig.focus === 'number' && localConfig.focus >= 0) ? localConfig.focus : 120,
     };
     onSaveConfig(finalConfig);
     onClose();
@@ -820,7 +839,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 value={localConfig.gain ?? localConfig.iso ?? 100}
                 onChange={(e) => {
                   const val = parseInt(e.target.value, 10);
-                  setLocalConfig({ ...localConfig, gain: val, iso: val, autoExposure: false });
+                  setLocalConfig({ ...localConfig, gain: val, iso: val, autoExposure: false, controlMode: 'manual' });
                 }}
                 style={getSliderStyle(localConfig.gain ?? localConfig.iso ?? 100, 100, 1600)}
                 className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
@@ -846,7 +865,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                     disabled={isRecording}
                     onClick={() => {
                       playWaterDropSound();
-                      setLocalConfig({ ...localConfig, autoFocus: !localConfig.autoFocus });
+                      setLocalConfig({ ...localConfig, autoFocus: !localConfig.autoFocus, controlMode: 'manual' });
                     }}
                     className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       localConfig.autoFocus
@@ -869,7 +888,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 disabled={isRecording}
                 value={localConfig.focus ?? 120}
                 onChange={(e) => {
-                  setLocalConfig({ ...localConfig, focus: parseInt(e.target.value, 10), autoFocus: false });
+                  setLocalConfig({ ...localConfig, focus: parseInt(e.target.value, 10), autoFocus: false, controlMode: 'manual' });
                 }}
                 style={getSliderStyle(localConfig.focus ?? 120, 0, 255)}
                 className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
@@ -894,7 +913,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                     disabled={isRecording}
                     onClick={() => {
                       playWaterDropSound();
-                      setLocalConfig({ ...localConfig, autoExposure: !localConfig.autoExposure });
+                      setLocalConfig({ ...localConfig, autoExposure: !localConfig.autoExposure, controlMode: 'manual' });
                     }}
                     className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       localConfig.autoExposure
@@ -917,7 +936,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                 disabled={isRecording}
                 value={localConfig.exposure ?? 10}
                 onChange={(e) => {
-                  setLocalConfig({ ...localConfig, exposure: parseInt(e.target.value, 10), autoExposure: false });
+                  setLocalConfig({ ...localConfig, exposure: parseInt(e.target.value, 10), autoExposure: false, controlMode: 'manual' });
                 }}
                 style={getSliderStyle(localConfig.exposure ?? 10, 1, 33)}
                 className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
@@ -944,7 +963,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   max={50}
                   disabled={isRecording}
                   value={localConfig.brightness ?? 0}
-                  onChange={(e) => setLocalConfig({ ...localConfig, brightness: parseInt(e.target.value, 10) })}
+                  onChange={(e) => setLocalConfig({ ...localConfig, brightness: parseInt(e.target.value, 10), controlMode: 'manual' })}
                   style={getSliderStyle(localConfig.brightness ?? 0, -50, 50)}
                   className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 />
@@ -963,7 +982,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   max={100}
                   disabled={isRecording}
                   value={localConfig.contrast ?? 50}
-                  onChange={(e) => setLocalConfig({ ...localConfig, contrast: parseInt(e.target.value, 10) })}
+                  onChange={(e) => setLocalConfig({ ...localConfig, contrast: parseInt(e.target.value, 10), controlMode: 'manual' })}
                   style={getSliderStyle(localConfig.contrast ?? 50, 0, 100)}
                   className="w-full h-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                 />

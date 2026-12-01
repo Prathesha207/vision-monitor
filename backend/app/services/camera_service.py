@@ -19,26 +19,62 @@ logger = setup_logger("camera-service")
 # CAMERA CRUD
 # =========================================================
 
+def _apply_camera_control_rules(camera: Camera, explicit_keys: set[str] | None = None) -> None:
+    """Normalize camera control defaults without clobbering explicit user edits."""
+    control_override_keys = {
+        "exposure", "gain", "focus", "brightness", "contrast",
+        "auto_exposure", "auto_focus",
+    }
+    switching_to_auto = (
+        camera.control_mode == "auto"
+        and (explicit_keys is None or "control_mode" in explicit_keys)
+        and (explicit_keys is None or not (control_override_keys & explicit_keys))
+    )
+
+    if switching_to_auto:
+        camera.exposure = 16.0
+        camera.gain = 400.0
+        camera.focus = 120
+        camera.brightness = 0
+        camera.contrast = 50
+        camera.auto_exposure = False
+        camera.auto_focus = False
+        return
+
+    if (
+        explicit_keys is not None
+        and camera.control_mode is None
+        and any(k in explicit_keys for k in ("exposure", "gain", "focus"))
+    ):
+        camera.control_mode = "manual"
+    elif not camera.control_mode:
+        camera.control_mode = "manual"
+
+    if camera.exposure is None:
+        camera.exposure = 16.0
+    if camera.gain is None:
+        camera.gain = 400.0
+    if camera.focus is None or camera.focus < 0:
+        camera.focus = 120
+    if camera.brightness is None:
+        camera.brightness = 0
+    if camera.contrast is None:
+        camera.contrast = 50
+    if camera.auto_exposure is None:
+        camera.auto_exposure = False
+    if camera.auto_focus is None:
+        camera.auto_focus = False
+
+
 def create_camera(db: Session, data: CameraCreate):
     try:
         logger.info("[CREATE_CAMERA] Called")
 
-        camera = Camera(**data.model_dump())
+        payload = data.model_dump()
+        explicit_keys = set(data.model_dump(exclude_unset=True).keys())
+        camera = Camera(**payload)
 
-        # Apply control mode rules
-        if camera.control_mode == "auto":
-            camera.exposure = 16.0
-            camera.gain = 400.0
-            camera.focus = 120
-            camera.brightness = 0
-            camera.contrast = 50
-            camera.auto_exposure = False
-            camera.auto_focus = False
-        else:
-            if camera.focus is None or camera.focus <= 0:
-                camera.focus = 120
-            camera.auto_exposure = False
-            camera.auto_focus = False
+        _apply_camera_control_rules(camera, explicit_keys)
 
         db.add(camera)
         db.commit()
@@ -94,28 +130,8 @@ def update_camera_partial(db: Session, camera_id: int, data: CameraUpdate):
         for key, value in update_data.items():
             setattr(camera, key, value)
 
-        # Apply control mode AFTER update
-        if camera.control_mode == "auto":
-            camera.exposure = 16.0
-            camera.gain = 400.0
-            camera.focus = 120
-            camera.brightness = 0
-            camera.contrast = 50
-            camera.auto_exposure = False
-            camera.auto_focus = False
-        elif camera.control_mode == "manual":
-            if camera.focus is None or camera.focus <= 0:
-                camera.focus = 120
-            camera.auto_exposure = False
-            camera.auto_focus = False
-        elif camera.exposure is not None or camera.gain is not None or camera.focus is not None:
-            camera.control_mode = "manual"
-            if camera.focus is None or camera.focus <= 0:
-                camera.focus = 120
-            if camera.auto_exposure is None:
-                camera.auto_exposure = False
-            if camera.auto_focus is None:
-                camera.auto_focus = False
+        # Normalize missing fields without overwriting explicit user settings
+        _apply_camera_control_rules(camera, set(update_data.keys()))
 
         db.commit()
         db.refresh(camera)
@@ -124,19 +140,16 @@ def update_camera_partial(db: Session, camera_id: int, data: CameraUpdate):
         try:
             from app.services.oak_camera_service import oak_camera_service
             if oak_camera_service.is_running and not oak_camera_service.is_recording_active():
-                if camera.control_mode == "auto":
-                    oak_camera_service.reset_controls()
-                else:
-                    oak_camera_service.update_controls(
-                        exposure=camera.exposure,
-                        gain=camera.gain,
-                        focus=camera.focus,
-                        brightness=camera.brightness,
-                        contrast=camera.contrast,
-                        auto_focus=camera.auto_focus,
-                        auto_exposure=camera.auto_exposure,
-                        control_mode=camera.control_mode,
-                    )
+                oak_camera_service.update_controls(
+                    exposure=camera.exposure,
+                    gain=camera.gain,
+                    focus=camera.focus,
+                    brightness=camera.brightness,
+                    contrast=camera.contrast,
+                    auto_focus=camera.auto_focus,
+                    auto_exposure=camera.auto_exposure,
+                    control_mode=camera.control_mode,
+                )
         except Exception as sync_err:
             logger.debug(f"[UPDATE_CAMERA] Dynamic control sync skipped: {sync_err}")
 
@@ -311,29 +324,16 @@ def update_basic_config(db: Session, data: BasicConfigUpdate):
             camera_data = data.camera.model_dump(exclude_unset=True)
             camera = Camera(**camera_data)
             db.add(camera)
+            _apply_camera_control_rules(camera, set(camera_data.keys()))
 
         else:
+            cam_data = data.camera.model_dump(exclude_unset=True) if data.camera else {}
             if data.camera:
                 logger.info("[CONFIG] Updating Camera")
 
-                cam_data = data.camera.model_dump(exclude_unset=True)
                 for key, value in cam_data.items():
                     setattr(camera, key, value)
-
-        # Apply control mode AFTER update/create
-        if camera.control_mode == "auto":
-            camera.exposure = 16.0
-            camera.gain = 400.0
-            camera.focus = 120
-            camera.brightness = 0
-            camera.contrast = 50
-            camera.auto_exposure = False
-            camera.auto_focus = False
-        elif camera.control_mode == "manual":
-            if camera.focus is None or camera.focus <= 0:
-                camera.focus = 120
-            camera.auto_exposure = False
-            camera.auto_focus = False
+            _apply_camera_control_rules(camera, set(cam_data.keys()))
 
         # =========================================================
         # TRAINING

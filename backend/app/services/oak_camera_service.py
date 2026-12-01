@@ -329,7 +329,18 @@ class OakCameraService:
                     logger.error(f"[PIPELINE] ColorCamera fallback also failed: {color_err}")
                     raise cam_err
 
-            if control_mode == "auto":
+            raw_b = config.brightness if config.brightness is not None else 0
+            raw_c = config.contrast if config.contrast is not None else 50
+            try:
+                brightness = max(-50, min(50, int(round(float(raw_b)))))
+                contrast = max(0, min(100, int(round(float(raw_c)))))
+            except Exception:
+                brightness, contrast = 0, 50
+
+            cfg_ae = bool(getattr(config, "auto_exposure", False))
+            cfg_af = bool(getattr(config, "auto_focus", False))
+
+            if control_mode == "auto" and not cfg_ae and not cfg_af:
                 # For standard inspection stream: Do NOT run CONTINUOUS_VIDEO autofocus (causes focus hunting on moving objects).
                 # Keep autofocus OFF and lock to calibrated standard focus (120) and standard exposure (16ms, 400 ISO)
                 # so the image remains perfectly steady and never hunts or flickers when objects move.
@@ -337,52 +348,60 @@ class OakCameraService:
                 self.current_exposure_us = 16000
                 self.current_gain = 400
                 self.current_focus = 120
-                self.current_brightness = 0
-                self.current_contrast = 50
+                self.current_brightness = brightness
+                self.current_contrast = contrast
                 self.auto_exposure_enabled = False
                 self.auto_focus_enabled = False
                 init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
                 init_ctrl.setManualFocus(self.current_focus)
                 init_ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-                init_ctrl.setBrightness(0)
-                init_ctrl.setContrast(0)
-                logger.info("[PIPELINE] Auto mode: calibrated steady stream (Focus=120, Exp=16ms, Gain=400 ISO, continuous AF hunting disabled)")
+                init_ctrl.setBrightness(max(-10, min(10, round(self.current_brightness / 5.0))))
+                init_ctrl.setContrast(max(-10, min(10, round((self.current_contrast - 50) / 5.0))))
+                logger.info(
+                    f"[PIPELINE] Auto mode: calibrated steady stream (Focus=120, Exp=16ms, Gain=400 ISO, "
+                    f"brightness={self.current_brightness}, contrast={self.current_contrast})"
+                )
             else:
                 self._ae_limit_us = None
                 raw_exp = config.exposure if config.exposure is not None else 16
                 raw_gain = config.gain if config.gain is not None else 400
                 raw_focus = config.focus if config.focus is not None else 120
-                raw_brightness = config.brightness if config.brightness is not None else 0
-                raw_contrast = config.contrast if config.contrast is not None else 50
                 try:
                     exposure_us = self._normalize_exposure_us(raw_exp)
                     gain = max(100, min(1600, int(round(float(raw_gain)))))
                     focus = max(0, min(255, int(round(float(raw_focus)))))
-                    brightness = max(-50, min(50, int(round(float(raw_brightness)))))
-                    contrast = max(0, min(100, int(round(float(raw_contrast)))))
                 except Exception:
                     logger.warning("[PIPELINE] Invalid manual values — using calibrated defaults")
-                    exposure_us, gain, focus, brightness, contrast = 16000, 400, 120, 0, 50
+                    exposure_us, gain, focus = 16000, 400, 120
 
                 self.current_exposure_us = exposure_us
                 self.current_gain = gain
                 self.current_focus = focus
                 self.current_brightness = brightness
                 self.current_contrast = contrast
-                self.auto_exposure_enabled = False
-                self.auto_focus_enabled = False
+                self.auto_exposure_enabled = cfg_ae
+                self.auto_focus_enabled = cfg_af
 
-                init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-                init_ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-                init_ctrl.setManualFocus(self.current_focus)
+                if self.auto_focus_enabled:
+                    init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.CONTINUOUS_VIDEO)
+                else:
+                    init_ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
+                    init_ctrl.setManualFocus(self.current_focus)
+
+                if self.auto_exposure_enabled:
+                    init_ctrl.setAutoExposureEnable()
+                else:
+                    init_ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
+
                 hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
                 hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
                 init_ctrl.setBrightness(hw_b)
                 init_ctrl.setContrast(hw_c)
                 logger.info(
-                    f"[PIPELINE] Manual (from DB): exp={self.current_exposure_us}µs ({self.current_exposure_us / 1000:.1f}ms), "
+                    f"[PIPELINE] Loaded from DB (mode={control_mode}): exp={self.current_exposure_us}µs ({self.current_exposure_us / 1000:.1f}ms), "
                     f"gain={self.current_gain}, focus={self.current_focus}, "
-                    f"brightness={self.current_brightness}, contrast={self.current_contrast}"
+                    f"brightness={self.current_brightness}, contrast={self.current_contrast}, "
+                    f"auto_exp={self.auto_exposure_enabled}, auto_focus={self.auto_focus_enabled}"
                 )
 
             is_usb2 = False
@@ -1118,40 +1137,62 @@ class OakCameraService:
             "locked_for_recording": self.is_recording_active(),
         }
 
-    def _apply_current_controls_to_hardware(self, lock_awb: bool | None = None) -> None:
-        """Re-apply the active saved/runtime controls via _control_queue so firmware never overrides them."""
-        if not self._is_running or not self.is_connected or self._control_queue is None:
-            return
-        try:
-            ctrl = dai.CameraControl()
+    def _populate_dai_control(self, ctrl: dai.CameraControl, lock_awb: bool | None = None, trigger_af: bool = False) -> None:
+        """Apply current runtime AE/AF/exposure/gain/focus/brightness/contrast state onto a CameraControl."""
+        if self.auto_focus_enabled:
+            ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.CONTINUOUS_VIDEO)
+            if trigger_af:
+                try:
+                    ctrl.setAutoFocusTrigger()
+                except Exception:
+                    pass
+        else:
             ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
             ctrl.setManualFocus(self.current_focus)
+
+        if self.auto_exposure_enabled:
+            ctrl.setAutoExposureEnable()
+            if self._ae_limit_us is not None:
+                try:
+                    ctrl.setAutoExposureLimit(self._ae_limit_us)
+                except Exception:
+                    pass
+        else:
             try:
                 ctrl.setAutoExposureLock(False)
             except Exception:
                 pass
             ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
 
-            hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-            hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
+        hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
+        hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
+        try:
+            ctrl.setBrightness(hw_b)
+            ctrl.setContrast(hw_c)
+        except Exception:
+            pass
+
+        if lock_awb is not None:
             try:
-                ctrl.setBrightness(hw_b)
-                ctrl.setContrast(hw_c)
+                ctrl.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.AUTO)
+                ctrl.setAutoWhiteBalanceLock(bool(lock_awb))
             except Exception:
                 pass
 
-            if lock_awb is not None:
-                try:
-                    ctrl.setAutoWhiteBalanceLock(bool(lock_awb))
-                except Exception:
-                    pass
-
+    def _apply_current_controls_to_hardware(self, lock_awb: bool | None = None) -> None:
+        """Re-apply the active saved/runtime controls via _control_queue so firmware never overrides them."""
+        if not self._is_running or not self.is_connected or self._control_queue is None:
+            return
+        try:
+            ctrl = dai.CameraControl()
+            self._populate_dai_control(ctrl, lock_awb=lock_awb)
             self._control_queue.send(ctrl)
             logger.info(
                 f"[CONTROL] Applied runtime controls -> mode={self.control_mode}, "
                 f"exp={self.current_exposure_us}µs ({self.current_exposure_us / 1000:.1f}ms), "
                 f"gain={self.current_gain} ISO, focus={self.current_focus}, "
-                f"brightness={self.current_brightness}, contrast={self.current_contrast}"
+                f"brightness={self.current_brightness}, contrast={self.current_contrast}, "
+                f"auto_exp={self.auto_exposure_enabled}, auto_focus={self.auto_focus_enabled}"
                 + (f", awb_lock={lock_awb}" if lock_awb is not None else "")
             )
         except Exception as e:
@@ -1160,10 +1201,8 @@ class OakCameraService:
             else:
                 logger.warning(f"[CONTROL] Runtime control apply failed: {e}")
 
-    def reset_controls(self) -> dict:
-        """Resets camera controls to active database configuration or calibrated steady stream defaults.
-        Disables continuous AF hunting and AE fluctuations so object movement does not cause blur or flicker.
-        """
+    def reset_controls(self, camera_id: int | None = None) -> dict:
+        """Resets camera controls to active database configuration or calibrated steady stream defaults."""
         if self.is_recording_active():
             logger.warning("[CONTROL] Rejected reset_controls — recording is active")
             return {
@@ -1180,17 +1219,19 @@ class OakCameraService:
         db = SessionLocal()
         cam = None
         try:
-            if self._active_camera_id is not None:
-                cam = db.query(Camera).filter(Camera.id == self._active_camera_id).first()
+            resolved_id = camera_id or self._active_camera_id
+            if resolved_id is not None:
+                cam = db.query(Camera).filter(Camera.id == resolved_id).first()
             if cam is None:
                 cam = camera_service.get_camera_config(db)
             if cam is not None:
+                self._active_camera_id = cam.id
                 self.current_brightness = cam.brightness if cam.brightness is not None else 0
                 self.current_contrast = cam.contrast if cam.contrast is not None else 50
-                self.current_gain = int(cam.gain) if cam.gain is not None else 400
-                self.current_focus = int(cam.focus) if cam.focus and cam.focus > 0 else 120
-                exp_ms = float(cam.exposure) if cam.exposure is not None else 16.0
-                self.current_exposure_us = int(round(exp_ms * 1000.0))
+                self.current_gain = max(100, min(1600, int(round(cam.gain)))) if cam.gain is not None else 400
+                self.current_focus = max(0, min(255, int(round(cam.focus)))) if cam.focus is not None and cam.focus >= 0 else 120
+                exp_val = float(cam.exposure) if cam.exposure is not None else 16.0
+                self.current_exposure_us = self._normalize_exposure_us(exp_val)
                 self.auto_exposure_enabled = bool(cam.auto_exposure)
                 self.auto_focus_enabled = bool(cam.auto_focus)
                 self.control_mode = cam.control_mode or "manual"
@@ -1202,41 +1243,35 @@ class OakCameraService:
                 self.current_exposure_us = 16000
                 self.auto_exposure_enabled = False
                 self.auto_focus_enabled = False
-                self.control_mode = "manual"
+                self.control_mode = "auto"
         finally:
             db.close()
 
         if not self._is_running or not self.is_connected or self._control_queue is None:
             return {
                 "status": "ok",
+                "camera_id": self._active_camera_id,
                 "message": "Controls reset to saved database settings",
                 "settings": self.get_current_controls(),
             }
 
-        ctrl = dai.CameraControl()
         try:
-            ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-            ctrl.setManualFocus(self.current_focus)
-            ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-            try:
-                ctrl.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.AUTO)
-                ctrl.setAutoWhiteBalanceLock(False)
-            except Exception:
-                pass
-            hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-            ctrl.setBrightness(hw_b)
-            hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
-            ctrl.setContrast(hw_c)
-
+            ctrl = dai.CameraControl()
+            self._populate_dai_control(ctrl, lock_awb=False)
             self._control_queue.send(ctrl)
-            logger.info(f"[CONTROL] 🔄 Camera reset to saved database settings (Focus={self.current_focus}, Exp={self.current_exposure_us}µs, Gain={self.current_gain})")
+            logger.info(
+                f"[CONTROL] Camera reset to saved database settings (mode={self.control_mode}, "
+                f"Focus={self.current_focus}, Exp={self.current_exposure_us}µs, Gain={self.current_gain}, "
+                f"AE={self.auto_exposure_enabled}, AF={self.auto_focus_enabled})"
+            )
             return {
                 "status": "ok",
+                "camera_id": self._active_camera_id,
                 "message": "Camera controls reset to saved database settings",
                 "settings": self.get_current_controls(),
             }
         except Exception as e:
-            logger.warning(f"[CONTROL] Factory reset send failed: {e}")
+            logger.warning(f"[CONTROL] Reset send failed: {e}")
             return {"status": "error", "message": str(e)}
 
     def update_controls(
@@ -1283,13 +1318,10 @@ class OakCameraService:
         if exposure is not None:
             self.current_exposure_us = self._normalize_exposure_us(exposure)
 
-        if auto_exposure is True and control_mode != "manual":
+        if auto_exposure is True:
             self.auto_exposure_enabled = True
-            self.control_mode = "auto"
         elif auto_exposure is False or (auto_exposure is None and (exposure is not None or gain is not None)):
             self.auto_exposure_enabled = False
-            if control_mode != "auto":
-                self.control_mode = "manual"
 
         if auto_focus is True:
             self.auto_focus_enabled = True
@@ -1300,80 +1332,23 @@ class OakCameraService:
             return {"status": "ok", "settings": self.get_current_controls()}
 
         ctrl = dai.CameraControl()
-        should_send = False
-
-        # 2. Exposure & Gain Logic
-        if auto_exposure is True and self.control_mode == "auto":
-            try:
-                ctrl.setAutoExposureEnable()
-                if self._ae_limit_us is not None:
-                    try:
-                        ctrl.setAutoExposureLimit(self._ae_limit_us)
-                    except Exception:
-                        pass
-                should_send = True
-            except Exception as e:
-                logger.warning(f"[CONTROL] setAutoExposureEnable failed: {e}")
-        elif self.control_mode == "manual" or auto_exposure is False or (auto_exposure is None and (exposure is not None or gain is not None)):
-            try:
-                ctrl.setAutoExposureLock(False)
-                ctrl.setManualExposure(self.current_exposure_us, self.current_gain)
-                should_send = True
-            except Exception as e:
-                logger.warning(f"[CONTROL] setManualExposure failed: {e}")
-
-        # 3. Focus Logic (Both auto_focus toggle and manual focus position)
-        if auto_focus is True and self.control_mode != "manual":
-            try:
-                ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.CONTINUOUS_VIDEO)
-                try:
-                    ctrl.setAutoFocusTrigger()
-                except Exception:
-                    pass
-                should_send = True
-            except Exception as e:
-                logger.warning(f"[CONTROL] setAutoFocusMode failed: {e}")
-        elif self.control_mode == "manual" or auto_focus is False or (auto_focus is None and focus is not None):
-            try:
-                ctrl.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
-                ctrl.setManualFocus(self.current_focus)
-                should_send = True
-            except Exception as e:
-                logger.warning(f"[CONTROL] setManualFocus failed: {e}")
-
-        # 4. Hardware Brightness (-10 to 10)
-        if self.control_mode == "manual" or brightness is not None:
-            try:
-                hw_b = max(-10, min(10, round(self.current_brightness / 5.0)))
-                ctrl.setBrightness(hw_b)
-                should_send = True
-            except Exception as e:
-                logger.debug(f"[CONTROL] setBrightness failed: {e}")
-
-        # 5. Hardware Contrast (-10 to 10)
-        if self.control_mode == "manual" or contrast is not None:
-            try:
-                hw_c = max(-10, min(10, round((self.current_contrast - 50) / 5.0)))
-                ctrl.setContrast(hw_c)
-                should_send = True
-            except Exception as e:
-                logger.debug(f"[CONTROL] setContrast failed: {e}")
-
-        # 6. Send to device
-        if should_send:
-            try:
-                self._control_queue.send(ctrl)
-                logger.info(
-                    f"[CONTROL] Dispatched -> mode={self.control_mode}, exp={self.current_exposure_us}µs, "
-                    f"gain={self.current_gain} ISO, focus={self.current_focus}, "
-                    f"brightness={self.current_brightness}, contrast={self.current_contrast}, "
-                    f"auto_exp={self.auto_exposure_enabled}, auto_focus={self.auto_focus_enabled}"
-                )
-            except Exception as e:
-                if "closed" in str(e).lower() or "xlink" in str(e).lower():
-                    self._on_device_lost("Control queue closed")
-                else:
-                    logger.warning(f"[CONTROL] Device send failed: {e}")
+        try:
+            self._populate_dai_control(
+                ctrl,
+                trigger_af=(auto_focus is True),
+            )
+            self._control_queue.send(ctrl)
+            logger.info(
+                f"[CONTROL] Dispatched -> mode={self.control_mode}, exp={self.current_exposure_us}µs, "
+                f"gain={self.current_gain} ISO, focus={self.current_focus}, "
+                f"brightness={self.current_brightness}, contrast={self.current_contrast}, "
+                f"auto_exp={self.auto_exposure_enabled}, auto_focus={self.auto_focus_enabled}"
+            )
+        except Exception as e:
+            if "closed" in str(e).lower() or "xlink" in str(e).lower():
+                self._on_device_lost("Control queue closed")
+            else:
+                logger.warning(f"[CONTROL] Device send failed: {e}")
 
         return {"status": "ok", "settings": self.get_current_controls()}
 
@@ -1403,7 +1378,17 @@ class OakCameraService:
 
         # Sync runtime & hardware state with any explicit values passed by the Save button
         if target_mode == "auto":
-            self.reset_controls()
+            has_explicit_overrides = any(v is not None for v in (exposure, gain, focus, brightness, contrast)) or bool(auto_exposure) or bool(auto_focus)
+            self.update_controls(
+                control_mode="auto",
+                exposure=exposure if exposure is not None else 16.0,
+                gain=gain if gain is not None else 400.0,
+                focus=focus if focus is not None else 120,
+                brightness=brightness if brightness is not None else 0,
+                contrast=contrast if contrast is not None else 50,
+                auto_exposure=bool(auto_exposure) if (has_explicit_overrides and auto_exposure is not None) else False,
+                auto_focus=bool(auto_focus) if (has_explicit_overrides and auto_focus is not None) else False,
+            )
         elif any(v is not None for v in (target_mode, exposure, gain, focus, brightness, contrast, auto_exposure, auto_focus)):
             self.update_controls(
                 exposure=exposure,
@@ -1411,9 +1396,9 @@ class OakCameraService:
                 focus=focus,
                 brightness=brightness,
                 contrast=contrast,
-                auto_focus=False if target_mode == "manual" else auto_focus,
-                auto_exposure=False if target_mode == "manual" else auto_exposure,
-                control_mode=target_mode or "manual",
+                auto_focus=auto_focus,
+                auto_exposure=auto_exposure,
+                control_mode=target_mode or self.control_mode or "manual",
             )
 
         from app.core.database import SessionLocal
@@ -1435,22 +1420,13 @@ class OakCameraService:
 
             self._active_camera_id = cam.id
             cam.control_mode = self.control_mode
-            if self.control_mode == "auto":
-                cam.exposure = 16.0
-                cam.gain = 400.0
-                cam.focus = 120
-                cam.brightness = 0
-                cam.contrast = 50
-                cam.auto_exposure = False
-                cam.auto_focus = False
-            else:
-                cam.exposure = round(self.current_exposure_us / 1000.0, 2)
-                cam.gain = float(self.current_gain)
-                cam.focus = int(self.current_focus)
-                cam.brightness = int(self.current_brightness)
-                cam.contrast = int(self.current_contrast)
-                cam.auto_exposure = False
-                cam.auto_focus = False
+            cam.exposure = round(self.current_exposure_us / 1000.0, 2)
+            cam.gain = float(self.current_gain)
+            cam.focus = int(self.current_focus)
+            cam.brightness = int(self.current_brightness)
+            cam.contrast = int(self.current_contrast)
+            cam.auto_exposure = bool(self.auto_exposure_enabled)
+            cam.auto_focus = bool(self.auto_focus_enabled)
 
             db.commit()
             db.refresh(cam)

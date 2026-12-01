@@ -125,15 +125,22 @@ export const cameraService = {
     return res.data;
   },
 
-  async resetCameraControls() {
+  async resetCameraControls(cameraId?: number | string | null) {
+    const parsedId =
+      typeof cameraId === 'number'
+        ? cameraId
+        : typeof cameraId === 'string' && !Number.isNaN(Number(cameraId))
+          ? Number(cameraId)
+          : undefined;
+    const payload = parsedId !== undefined ? { camera_id: parsedId } : undefined;
     try {
-      const res = await api.post("/oak/controls/reset");
+      const res = await api.post("/oak/controls/reset", payload);
       return res.data;
     } catch (err: any) {
       if (err?.response?.status === 409) {
         throw err;
       }
-      const res = await api.post("/oak/controls", { reset: true, auto_exposure: false, auto_focus: false, brightness: 0, contrast: 50 });
+      const res = await api.post("/oak/controls", { reset: true, ...(payload || {}) });
       return res.data;
     }
   },
