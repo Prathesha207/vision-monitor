@@ -184,7 +184,7 @@ export const useVideoUpload = (
     setIsDragOver(false);
     if (!isVideoSource) return;
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type.startsWith('video/')) {
+    if (file && (file.type.startsWith('video/') || /\.(mp4|avi|mov|mkv|wmv|flv|m4v|webm)$/i.test(file.name))) {
       processUploadedFile(file);
     }
   };

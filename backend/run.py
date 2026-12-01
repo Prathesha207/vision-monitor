@@ -57,27 +57,29 @@ if os.path.exists(_bundled_torch_hub):
     os.environ["TORCH_HOME"] = _bundled_torch_hub
 
 # -------------------------------------------------------------------------
-# CRITICAL FIX FOR PYINSTALLER + PYTORCH DEADLOCKS
+# CRITICAL FIX FOR WINDOWS PYINSTALLER + PYTORCH DEADLOCKS
 # -------------------------------------------------------------------------
-# PyTorch/OpenMP often deadlocks when run inside a ThreadPoolExecutor on Windows 
-# from a PyInstaller executable. We must force single-threading for the backend BLAS/OMP.
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-os.environ["NUMEXPR_NUM_THREADS"] = "1"
+# PyTorch/OpenMP can deadlock when run inside a ThreadPoolExecutor on Windows
+# from a frozen PyInstaller executable. Restrict threads there, while keeping
+# full multi-threaded OpenCV/PyTorch throughput on Linux and dev environments.
+if sys.platform == "win32" and getattr(sys, "frozen", False):
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
-try:
-    import cv2
-    cv2.setNumThreads(0)
-except Exception:
-    pass
+    try:
+        import cv2
+        cv2.setNumThreads(0)
+    except Exception:
+        pass
 
-try:
-    import torch
-    torch.set_num_threads(1)
-except Exception:
-    pass
+    try:
+        import torch
+        torch.set_num_threads(1)
+    except Exception:
+        pass
 
 from app.main import app
 

@@ -225,7 +225,6 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
     tray_counter = session["tray_counter"]
     session["frames_processed"] += 1
 
-    annotated_frame = frame.copy()
     t_infer_start = time.perf_counter()
     try:
         inference_lock = session.get("inference_lock")
@@ -233,15 +232,15 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
             with torch.inference_mode():
                 if inference_lock:
                     with inference_lock:
-                        result = tray_counter.process_frame(annotated_frame)
+                        result = tray_counter.process_frame(frame)
                 else:
-                    result = tray_counter.process_frame(annotated_frame)
+                    result = tray_counter.process_frame(frame)
         else:
             if inference_lock:
                 with inference_lock:
-                    result = tray_counter.process_frame(annotated_frame)
+                    result = tray_counter.process_frame(frame)
             else:
-                result = tray_counter.process_frame(annotated_frame)
+                result = tray_counter.process_frame(frame)
     except Exception as e:
         logger.error(f"Error in TrayCounter for session {session_id}: {e}", exc_info=True)
         return {"session_id": session_id, "status": "error",
@@ -249,12 +248,8 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
 
     infer_latency_ms = (time.perf_counter() - t_infer_start) * 1000
     infer_fps = round(1000.0 / infer_latency_ms, 1) if infer_latency_ms > 0 else 0.0
-
-    try:
-        annotated_frame = tray_counter.draw(frame)
-    except Exception as draw_err:
-        logger.warning(f"TrayCounter draw failed on camera frame {session['frames_processed']}: {draw_err}")
-        annotated_frame = frame
+    # Callers (e.g. oak_camera_service) render detections on frontend/overlay separately, so skip unused draw(frame)
+    annotated_frame = frame
 
     status = result.get("status", "NORMAL")
     counts = result.get("counts") or {}

@@ -144,6 +144,18 @@ def _preload_model_background():
         if TrayCounter is not None and os.path.exists(cfg_path):
             logger.info("[STARTUP] Preloading TrayCounter ML model into memory (GPU if available)...")
             try:
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+                            torch.backends.cuda.matmul.allow_tf32 = True
+                        if hasattr(torch.backends, "cudnn"):
+                            torch.backends.cudnn.allow_tf32 = True
+                            torch.backends.cudnn.benchmark = True
+                        if hasattr(torch, "set_float32_matmul_precision"):
+                            torch.set_float32_matmul_precision("high")
+                except Exception:
+                    pass
                 tray_counter_engine = TrayCounter(cfg_path)
                 tray_counter_engine.load_model()
                 logger.info("[STARTUP] TrayCounter ML model warm-up complete — GPU models loaded.")

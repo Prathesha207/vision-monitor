@@ -57,8 +57,10 @@ if command -v nvidia-smi >/dev/null 2>&1; then
         fi
       fi
     else
-      # Try official PyTorch CUDA indices from newest to older LTS releases
+      # Try TrayCount tested CUDA 13.2 build first, then fallback to compatible CUDA indices
       for ENTRY in \
+        "https://download.pytorch.org/whl/cu132|torch==2.15.0 torchvision==0.29.2" \
+        "https://download.pytorch.org/whl/cu130|torch torchvision" \
         "https://download.pytorch.org/whl/cu128|torch torchvision" \
         "https://download.pytorch.org/whl/cu126|torch torchvision" \
         "https://download.pytorch.org/whl/cu124|torch torchvision" \

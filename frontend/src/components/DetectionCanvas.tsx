@@ -356,7 +356,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         ...(isFullscreen ? { width: '100%', height: '100%', minHeight: '100vh', maxHeight: '100vh' } : {})
       }}
     >
-      <input type="file" ref={fileInputRef} onChange={handleFileInputChange} accept="video/*" className="hidden" />
+      <input type="file" ref={fileInputRef} onChange={handleFileInputChange} accept="video/*,video/x-msvideo,video/avi,.avi,.mp4,.mov,.mkv,.wmv,.flv,.m4v,.webm" className="hidden" />
 
       {/* Video Upload Card (simple non-interactive display card) */}
       {isWaitingForVideo && (

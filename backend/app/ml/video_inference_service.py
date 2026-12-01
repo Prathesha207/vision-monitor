@@ -22,7 +22,9 @@ Main exports:
 import tempfile
 import asyncio
 import os
+import queue
 import sys
+import threading
 import time
 import uuid
 import logging
@@ -447,6 +449,12 @@ class VideoInferenceService:
             
             cap = None
             out_writer = None
+            reader_stop = None
+            reader_thread = None
+            read_queue = None
+            io_queue = None
+            writer_thread = None
+            pending = None
             try:
                 if TrayCounter is None:
                     raise RuntimeError("traycount package is not installed.")
@@ -534,21 +542,111 @@ class VideoInferenceService:
                 start_time = time.time()
                 consecutive_failures = 0
                 pending = None
-                # Abort only after 30 consecutive frame failures (not 10) so transient CUDA
-                # errors on fresh user installs (driver warm-up, OOM spikes) don't kill the
-                # session prematurely. The per-frame CPU fallback will already have fired by
-                # then if the GPU was recoverable, so 30 is still a reasonable hard ceiling.
                 max_consecutive_failures = 30
-                # Hard ceiling on a single frame's inference time. Without this, a frame that
-                # trips an infinite loop / native-library stall inside DuckAnalyzer.process_frame
-                # (no exception raised, no return -- just stuck) hangs the whole session forever
-                # with no log line and no way to recover. A timeout raises asyncio.TimeoutError,
-                # which flows into the SAME frame_err handling below (CPU fallback, consecutive
-                # failure counting, eventual clean abort) instead of freezing indefinitely.
                 per_frame_timeout_s = 20.0
+                thumb_uri_cache: Dict[int, str] = {}
+                thumb_entries_by_id: Dict[int, Dict[str, Any]] = {}
+
+                # Pipelined video prefetch reader: decodes next frames concurrently while GPU runs process_frame()
+                reader_stop = threading.Event()
+                read_queue = queue.Queue(maxsize=4)
+
+                def _reader_worker():
+                    try:
+                        while not reader_stop.is_set():
+                            r_ok, r_frm = cap.read()
+                            if not r_ok or r_frm is None:
+                                recovered = None
+                                for _ in range(5):
+                                    if reader_stop.is_set():
+                                        break
+                                    rr, rf = cap.read()
+                                    if rr and rf is not None:
+                                        recovered = rf
+                                        break
+                                if recovered is not None:
+                                    r_frm = recovered
+                                    r_ok = True
+                                else:
+                                    while not reader_stop.is_set():
+                                        try:
+                                            read_queue.put((False, None), timeout=0.1)
+                                            break
+                                        except queue.Full:
+                                            continue
+                                    return
+                            while not reader_stop.is_set():
+                                try:
+                                    read_queue.put((True, r_frm), timeout=0.1)
+                                    break
+                                except queue.Full:
+                                    continue
+                    except Exception as read_err:
+                        logger.warning(f"Video reader worker error for session {session_id}: {read_err}")
+                        try:
+                            read_queue.put_nowait((False, None))
+                        except queue.Full:
+                            pass
+
+                reader_thread = threading.Thread(target=_reader_worker, daemon=True, name=f"vid-read-{session_id[:8]}")
+                reader_thread.start()
+
+                # Pipelined background MP4 writer + MJPEG streamer so disk/CPU encoding overlaps next GPU inference
+                loop = asyncio.get_running_loop()
+                io_queue = queue.Queue(maxsize=8)
+
+                def _push_stream_frame(fb: bytes):
+                    try:
+                        if session["queue"].full():
+                            session["queue"].get_nowait()
+                        session["queue"].put_nowait(fb)
+                    except Exception:
+                        pass
+
+                def _io_worker():
+                    while True:
+                        item = io_queue.get()
+                        if item is None:
+                            break
+                        f_i, raw_f, drawn_f = item
+                        try:
+                            if out_writer is not None and drawn_f is not None:
+                                out_writer.write(drawn_f)
+                            ok_jpg, buf = cv2.imencode(".jpg", raw_f, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                            if ok_jpg:
+                                frame_bytes = buf.tobytes()
+                                session["last_frame_bytes"] = frame_bytes
+                                if f_i % 30 == 1 and session_dir and os.path.isdir(session_dir):
+                                    try:
+                                        with open(os.path.join(session_dir, "last_frame.jpg"), "wb") as lf:
+                                            lf.write(frame_bytes)
+                                    except Exception:
+                                        pass
+                                if not loop.is_closed():
+                                    loop.call_soon_threadsafe(_push_stream_frame, frame_bytes)
+                        except Exception as io_err:
+                            logger.warning(f"Background frame I/O error on frame {f_i}: {io_err}")
+
+                writer_thread = threading.Thread(target=_io_worker, daemon=True, name=f"vid-io-{session_id[:8]}")
+                writer_thread.start()
+
+                def _infer_and_draw(engine, frame_in, need_draw: bool):
+                    if torch is not None:
+                        with torch.inference_mode():
+                            res = engine.process_frame(frame_in)
+                    else:
+                        res = engine.process_frame(frame_in)
+                    drawn = None
+                    if need_draw:
+                        try:
+                            drawn = engine.draw(frame_in)
+                        except Exception as draw_err:
+                            logger.warning(f"TrayCounter draw failed on video frame: {draw_err}")
+                            drawn = frame_in
+                    return res, drawn
 
                 while not session["stop_event"].is_set() and self._is_current_run(session_id, run_seq):
-                    ret, frame = cap.read()
+                    ret, frame = await loop.run_in_executor(self._io_executor, read_queue.get)
                     # A Stop -> Start may replace this task while OpenCV was
                     # decoding. Never publish even one old frame/stat update
                     # into the replacement run.
@@ -556,26 +654,14 @@ class VideoInferenceService:
                         break
 
                     if not ret or frame is None:
-                        # Transient decode drop recovery: try reading up to 5 times
-                        # before declaring genuine EOF to prevent premature cutoff (e.g. at frame 716)
-                        recovered_frame = None
-                        for _ in range(5):
-                            r_retry, f_retry = cap.read()
-                            if r_retry and f_retry is not None:
-                                recovered_frame = f_retry
-                                break
-                        if recovered_frame is not None:
-                            frame = recovered_frame
-                            ret = True
-                        else:
-                            # Genuine End of Video
-                            logger.info(f"Session {session_id}: reached true EOF at frame {frame_idx} (estimated total: {total_frames})")
-                            if frame_idx > 0:
-                                session["stats"]["total_frames"] = frame_idx
-                            session["status"] = "completed"
-                            session["stats"]["status"] = "completed"
-                            session["stats"]["progress"] = 100.0
-                            break
+                        # Genuine End of Video
+                        logger.info(f"Session {session_id}: reached true EOF at frame {frame_idx} (estimated total: {total_frames})")
+                        if frame_idx > 0:
+                            session["stats"]["total_frames"] = frame_idx
+                        session["status"] = "completed"
+                        session["stats"]["status"] = "completed"
+                        session["stats"]["progress"] = 100.0
+                        break
                     
                     height, width = frame.shape[:2]
                     frame_idx += 1
@@ -588,25 +674,18 @@ class VideoInferenceService:
                             f"({round(time.time() - start_time, 1)}s elapsed)"
                         )
 
-                    # Run heavy ML inference in a background thread with torch.inference_mode()
-                    # so no computation graphs or gradient memory leak across long video runs
-                    loop = asyncio.get_running_loop()
-                    annotated_frame = frame.copy()
-
-                    def _infer_frame(engine, frame_in):
-                        if torch is not None:
-                            with torch.inference_mode():
-                                return engine.process_frame(frame_in)
-                        return engine.process_frame(frame_in)
-
+                    # Run heavy ML inference (+ optional overlay draw for MP4) in background thread
+                    annotated_frame = frame
                     try:
                         pending = loop.run_in_executor(
-                            self._ml_executor, _infer_frame, tray_counter, annotated_frame
+                            self._ml_executor, _infer_and_draw, tray_counter, frame, out_writer is not None
                         )
-                        result = await asyncio.wait_for(
+                        result, drawn_out = await asyncio.wait_for(
                             pending,
                             timeout=per_frame_timeout_s,
                         )
+                        if drawn_out is not None:
+                            annotated_frame = drawn_out
                         if not self._is_current_run(session_id, run_seq):
                             break
                         consecutive_failures = 0
@@ -656,37 +735,14 @@ class VideoInferenceService:
                             "annotated_frame": annotated_frame,
                         }
                     
-                    # Extract the annotated frame from analyzer result if present
                     if not self._is_current_run(session_id, run_seq):
                         break
 
+                    # Offload MP4 write + JPEG stream encoding to background I/O thread
                     try:
-                        annotated_frame = tray_counter.draw(frame)
-                    except Exception as draw_err:
-                        logger.warning(f"TrayCounter draw failed on video frame {frame_idx}: {draw_err}")
-                        annotated_frame = frame
-
-                    # Write the fully annotated frame (drawn by TrayCounter) to the MP4
-                    if out_writer:
-                        out_writer.write(annotated_frame)
-
-                    # Stream raw (un-annotated) frame to frontend; frontend renders detection boxes itself
-                    success, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-                    if success:
-                        frame_bytes = buffer.tobytes()
-                        session["last_frame_bytes"] = frame_bytes
-                        if frame_idx % 30 == 1 and session_dir and os.path.isdir(session_dir):
-                            try:
-                                with open(os.path.join(session_dir, "last_frame.jpg"), "wb") as lf:
-                                    lf.write(frame_bytes)
-                            except Exception:
-                                pass
-                        try:
-                            if session["queue"].full():
-                                session["queue"].get_nowait()
-                            session["queue"].put_nowait(frame_bytes)
-                        except asyncio.QueueFull:
-                            pass
+                        io_queue.put_nowait((frame_idx, frame, annotated_frame))
+                    except queue.Full:
+                        await loop.run_in_executor(self._io_executor, io_queue.put, (frame_idx, frame, annotated_frame))
 
                     status = result.get("status", session["status"])
                     counts = result.get("counts") or {}
@@ -765,10 +821,11 @@ class VideoInferenceService:
                         is_mask_missing = toy_id in mask_missing_ids
                         is_toy_anomaly = is_excess or (not is_duck) or (toy_id in other_ids) or is_false_mask or is_mask_missing
 
-                        thumb_uri = None
-                        if toy_id in raw_thumbs:
+                        thumb_uri = thumb_uri_cache.get(toy_id)
+                        if thumb_uri is None and toy_id in raw_thumbs:
                             raw_b = raw_thumbs[toy_id]
                             thumb_uri = raw_b if str(raw_b).startswith("data:image") else f"data:image/jpeg;base64,{raw_b}"
+                            thumb_uri_cache[toy_id] = thumb_uri
 
                         detections.append({
                             "id": toy_id,
@@ -813,11 +870,14 @@ class VideoInferenceService:
                                     "thumbnail": thumb_uri,
                                 })
 
-                    # 3. Accumulate thumbnails for gallery
+                    # 3. Accumulate thumbnails for gallery (O(1) dict lookup + URI cache)
                     for toy_id, b64_str in raw_thumbs.items():
                         if not b64_str:
                             continue
-                        b64_uri = b64_str if str(b64_str).startswith("data:image") else f"data:image/jpeg;base64,{b64_str}"
+                        b64_uri = thumb_uri_cache.get(toy_id)
+                        if b64_uri is None:
+                            b64_uri = b64_str if str(b64_str).startswith("data:image") else f"data:image/jpeg;base64,{b64_str}"
+                            thumb_uri_cache[toy_id] = b64_uri
                         if toy_id in missing_ids:
                             evt = "missing"
                         elif toy_id in false_mask_ids:
@@ -833,18 +893,19 @@ class VideoInferenceService:
                         else:
                             evt = "confirmed"
 
-                        thumb_entry = {
-                            "id": toy_id,
-                            "event": evt,
-                            "thumbnail": b64_uri,
-                            "frame": frame_idx,
-                        }
-                        existing_entry = next((t for t in session["stats"]["thumbnails"] if t.get("id") == toy_id), None)
+                        existing_entry = thumb_entries_by_id.get(toy_id)
                         if existing_entry is not None:
                             existing_entry["event"] = evt
-                            if b64_uri:
+                            if not existing_entry.get("thumbnail") and b64_uri:
                                 existing_entry["thumbnail"] = b64_uri
                         else:
+                            thumb_entry = {
+                                "id": toy_id,
+                                "event": evt,
+                                "thumbnail": b64_uri,
+                                "frame": frame_idx,
+                            }
+                            thumb_entries_by_id[toy_id] = thumb_entry
                             session["stats"]["thumbnails"].append(thumb_entry)
 
                     elapsed  = time.time() - start_time
@@ -898,7 +959,7 @@ class VideoInferenceService:
                     # Yield control back to loop so FastAPI can serve other requests and check for stop signals
                     if session["stop_event"].is_set():
                         break
-                    await asyncio.sleep(0.001)
+                    await asyncio.sleep(0)
 
                 if session.get("status") == "completed" and self._is_current_run(session_id, run_seq):
                     # True EOF was reached; maintain completed status even if a stop event was set afterwards
@@ -948,6 +1009,28 @@ class VideoInferenceService:
                     session["stats"]["reasons"] = [str(e)]
             finally:
                 session["is_task_active"] = False
+                if reader_stop is not None:
+                    reader_stop.set()
+                if read_queue is not None:
+                    while True:
+                        try:
+                            read_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                if reader_thread is not None and reader_thread.is_alive():
+                    reader_thread.join(timeout=2.0)
+
+                if io_queue is not None:
+                    while True:
+                        try:
+                            io_queue.put(None, timeout=0.5)
+                            break
+                        except queue.Full:
+                            if writer_thread is None or not writer_thread.is_alive():
+                                break
+                if writer_thread is not None and writer_thread.is_alive():
+                    writer_thread.join(timeout=15.0)
+
                 if out_writer:
                     out_writer.release()
                 if cap:
