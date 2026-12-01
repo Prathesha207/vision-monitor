@@ -481,8 +481,10 @@ export default function App() {
     if (video.cameraRecordSessionId || isRunning) return;
     if (recording.isRecording) {
       const res = await recording.stopRecording();
+      await stopStreamCleanup(!(res && res.filename));
       if (res && res.filename) {
-        showToast('success', `Recording saved: ${res.filename}`);
+        showToast('success', `Recording saved: ${res.filename} • Stream stopped`);
+        addLog(`Recording saved (${res.filename}) and camera stream stopped.`, 'success');
       }
     } else {
       if (!camera.isStreaming && camera.startCameraStream) {
@@ -572,8 +574,7 @@ export default function App() {
     addLog('Camera reset • Detection cards, counts, and metrics cleared.', 'info');
   };
 
-  const handleStopStream = async () => {
-    playWaterDropSound();
+  const stopStreamCleanup = async (showStopToast: boolean = true) => {
     setIsRunning(false);
     setSelectedDuckId(null);
     setDucks([]);
@@ -594,8 +595,15 @@ export default function App() {
       await cameraService.stopStream();
     } catch { }
 
-    showToast('info', 'Camera stream stopped • Cleared for fresh stream');
-    addLog('Camera stream stopped • Canvas, overlays, and drawer cleared for fresh stream.', 'info');
+    if (showStopToast) {
+      showToast('info', 'Camera stream stopped • Cleared for fresh stream');
+      addLog('Camera stream stopped • Canvas, overlays, and drawer cleared for fresh stream.', 'info');
+    }
+  };
+
+  const handleStopStream = async () => {
+    playWaterDropSound();
+    await stopStreamCleanup(true);
   };
 
   const handleClearCameraRecord = () => {
