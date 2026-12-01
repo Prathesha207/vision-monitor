@@ -18,7 +18,7 @@ interface LandingScreenProps {
   cameraConnected?: boolean | null;
 }
 
-const MAX_WAIT_MS = 30_000;
+const MAX_WAIT_MS = 45_000;
 const POLL_INTERVAL_MS = 1000;
 
 export const LandingScreen: React.FC<LandingScreenProps> = ({
@@ -27,6 +27,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
 }) => {
   const [isHovered, setIsHovered] = useState(false);
   const [healthStatus, setHealthStatus] = useState<'connecting' | 'starting' | 'ready' | 'error'>('connecting');
+  const statusRef = useRef<'connecting' | 'starting' | 'ready' | 'error'>('connecting');
   const [healthMessage, setHealthMessage] = useState('Connecting to AI engine...');
   const [detailsVisible, setDetailsVisible] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
@@ -36,6 +37,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   useEffect(() => {
     mountedRef.current = true;
     startTimeRef.current = Date.now();
+    statusRef.current = 'connecting';
     setHealthStatus('connecting');
     setHealthMessage('Connecting to AI engine...');
 
@@ -49,12 +51,14 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
           const data = await res.json().catch(() => null);
           if (data && data.status === 'ready') {
             if (mountedRef.current) {
+              statusRef.current = 'ready';
               setHealthStatus('ready');
               setHealthMessage('AI Engine ready');
             }
             return;
           } else if (data && data.status === 'starting') {
             if (mountedRef.current) {
+              statusRef.current = 'starting';
               setHealthStatus('starting');
               setHealthMessage(
                 data.stage === 'loading_models'
@@ -70,18 +74,19 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
 
       const elapsed = Date.now() - startTimeRef.current;
       if (elapsed > 15000) {
-        if (mountedRef.current && healthStatus !== 'starting') {
+        if (mountedRef.current && statusRef.current !== 'starting') {
           setHealthMessage('AI engine is taking longer than expected...');
         }
       } else if (elapsed > 5000) {
-        if (mountedRef.current && healthStatus === 'connecting') {
+        if (mountedRef.current && statusRef.current === 'connecting') {
           setHealthMessage('Starting local backend...');
         }
       }
 
       // If backend is actively reporting 'starting', it is alive and loading models — do NOT trigger error timeout
-      if (elapsed > MAX_WAIT_MS && healthStatus !== 'starting') {
+      if (elapsed > MAX_WAIT_MS && statusRef.current !== 'starting') {
         if (mountedRef.current) {
+          statusRef.current = 'error';
           setHealthStatus('error');
         }
       }
@@ -102,6 +107,7 @@ export const LandingScreen: React.FC<LandingScreenProps> = ({
   const handleRetry = () => {
     setDetailsVisible(false);
     startTimeRef.current = Date.now();
+    statusRef.current = 'connecting';
     setHealthStatus('connecting');
     setHealthMessage('Connecting to AI engine...');
     setRetryCount((prev) => prev + 1);

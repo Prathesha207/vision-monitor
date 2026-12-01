@@ -9,7 +9,7 @@ import uuid
 import subprocess
 from pathlib import Path
 
-# --- PyInstaller PyTorch CUDA DLL Fix ---
+# --- PyInstaller PyTorch CUDA DLL Fix & Writable Runtime Dirs ---
 if getattr(sys, 'frozen', False):
     bundle_dir = sys._MEIPASS
     torch_lib = os.path.join(bundle_dir, 'torch', 'lib')
@@ -20,7 +20,17 @@ if getattr(sys, 'frozen', False):
                 os.add_dll_directory(torch_lib)
             except Exception:
                 pass
-# ----------------------------------------
+    try:
+        from app.core.app_paths import APP_DIR
+        yolo_cfg_dir = APP_DIR / "ultralytics"
+        yolo_cfg_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("YOLO_CONFIG_DIR", str(yolo_cfg_dir))
+        mpl_cfg_dir = APP_DIR / "matplotlib"
+        mpl_cfg_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("MPLCONFIGDIR", str(mpl_cfg_dir))
+    except Exception:
+        pass
+# ------------------------------------------------------------------
 
 from app.api.router import router
 from app.core.database import Base, engine
@@ -130,11 +140,14 @@ def _preload_model_background():
     global _backend_ready
     try:
         from app.utils.resource_path import resource_path
+        from app.core.app_paths import get_writable_traycount_config_path
 
         # Resolve config path (works both frozen PyInstaller and dev mode)
         cfg_path = resource_path("app/ml/config/config.yaml")
         if not os.path.exists(cfg_path):
             cfg_path = os.path.join(os.path.dirname(__file__), "ml", "config", "config.yaml")
+        if os.path.exists(cfg_path):
+            cfg_path = get_writable_traycount_config_path(cfg_path)
 
         try:
             from traycount import TrayCounter

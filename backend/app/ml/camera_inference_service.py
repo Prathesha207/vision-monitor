@@ -155,8 +155,10 @@ def _get_or_create_session(session_id: str, expected_duck_count: int,
             if _shared_tray_counter is not None:
                 tray_counter = _shared_tray_counter
             else:
+                from app.core.app_paths import get_writable_traycount_config_path
+                runtime_cfg = get_writable_traycount_config_path(_CONFIG_PATH)
                 logger.info(f"Creating fresh TrayCounter for camera session {session_id}.")
-                tray_counter = TrayCounter(_CONFIG_PATH)
+                tray_counter = TrayCounter(runtime_cfg)
                 tray_counter.load_model()
                 _shared_tray_counter = tray_counter
 

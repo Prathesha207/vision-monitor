@@ -189,61 +189,23 @@ function createSplashWindow() {
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
   })
 
-  splashWindow.loadURL(`
-    data:text/html;charset=UTF-8,
-    <html>
-      <body style="
-        margin:0;
-        display:flex;
-        justify-content:center;
-        align-items:center;
-        flex-direction:column;
-        background:#0B1020;
-        color:white;
-        font-family:sans-serif;
-        height:100vh;
-      ">
-        <h1 style="margin-bottom:10px;">
-          Duck Monitor
-        </h1>
-
-        <p id="status-msg" style="opacity:0.7; transition: opacity 0.3s;">
-          Starting backend services...
-        </p>
-
-        <div style="
-          margin-top:20px;
-          width:220px;
-          height:6px;
-          background:#1E293B;
-          border-radius:999px;
-          overflow:hidden;
-        ">
-          <div style="
-            width:40%;
-            height:100%;
-            background:#06B6D4;
-            animation: loading 1s infinite;
-          "></div>
-        </div>
-
-        <style>
-          @keyframes loading {
-            0% { transform: translateX(-100%); }
-            100% { transform: translateX(350%); }
-          }
-        </style>
-
-        <script>
-          // Update splash text to reflect model-loading phase
-          setTimeout(() => {
-            const el = document.getElementById('status-msg');
-            if (el) el.textContent = 'Loading AI model into GPU...';
-          }, 2500);
-        </script>
-      </body>
-    </html>
-  `)
+  const splashHtml = `<!DOCTYPE html>
+<html>
+  <body style="margin:0;display:flex;justify-content:center;align-items:center;flex-direction:column;background:#0B1020;color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;height:100vh;overflow:hidden;user-select:none;">
+    <h1 style="margin:0 0 10px 0;font-size:26px;font-weight:700;letter-spacing:-0.02em;">Duck Monitor</h1>
+    <p id="status-msg" style="margin:0;opacity:0.75;font-size:13px;">Starting local server...</p>
+    <div style="margin-top:20px;width:220px;height:6px;background:#1E293B;border-radius:999px;overflow:hidden;">
+      <div style="width:40%;height:100%;background:#06B6D4;animation:loading 1s ease-in-out infinite;"></div>
+    </div>
+    <style>
+      @keyframes loading {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(350%); }
+      }
+    </style>
+  </body>
+</html>`
+  splashWindow.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(splashHtml)}`)
 }
 
 /* =========================================================
@@ -457,37 +419,31 @@ async function startBackend() {
    WAIT FOR BACKEND
 ========================================================= */
 async function waitForBackend() {
-  let backendReady = false
   const startTime = Date.now()
-  // Keep polling until /health returns {status: "ready"}.
-  // The backend returns 503 {status: "starting"} while the ML model is loading.
-  // Hard cap of 3 minutes only to detect a crashed backend — not used in normal operation.
-  const HARD_CAP_MS = 180000
+  // Open the UI as soon as FastAPI is reachable ("starting" or "ready");
+  // LandingScreen displays live model warmup progress until status becomes "ready".
+  const HARD_CAP_MS = 60000
 
-  while (!backendReady) {
+  while (true) {
     try {
       const res = await axios.get(`${API_BASE}/health`, {
-        timeout: 2000,
-        // Accept 503 as a valid response (model still loading) — don't throw
+        timeout: 1500,
         validateStatus: (status) => status === 200 || status === 503,
       })
 
-      if (res.data && res.data.status === "ready") {
-        backendReady = true
-        console.log("Backend ready confirmed — ML model fully loaded.")
-        break
-      } else {
-        // status === "starting" — model is still loading, keep polling silently
-        console.log(`Backend starting: ${res.data && res.data.message || 'loading...'}`)
+      const st = res.data && res.data.status
+      if (st === "ready" || st === "starting") {
+        console.log(`Backend HTTP server reachable (status=${st}) — opening main window.`)
+        return
       }
     } catch (err) {
       // Connection refused — process still booting
     }
     if (Date.now() - startTime > HARD_CAP_MS) {
-      console.warn(`Backend hard cap (${HARD_CAP_MS / 1000}s) reached; proceeding anyway.`)
-      break
+      console.warn(`Backend boot wait (${HARD_CAP_MS / 1000}s) reached; opening window anyway.`)
+      return
     }
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    await new Promise((resolve) => setTimeout(resolve, 250))
   }
 }
 

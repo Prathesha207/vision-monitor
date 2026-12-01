@@ -140,11 +140,12 @@ pyinstaller --noconfirm --clean --onedir --name backend "$BACKEND_DIR/run.py" \
   --collect-all huggingface_hub \
   --collect-all traycount
 
-# Strip non-runtime development files directly in dist/backend
+# Strip non-runtime development files & cached dev templates directly in dist/backend
 chmod +x "$BACKEND_DIR/dist/backend/backend"
 find "$BACKEND_DIR/dist/backend" -name "*.a" -delete 2>/dev/null || true
 rm -rf "$BACKEND_DIR/dist/backend/_internal/torch/include" 2>/dev/null || true
 rm -rf "$BACKEND_DIR/dist/backend/_internal/triton" 2>/dev/null || true
+rm -rf "$BACKEND_DIR/dist/backend/_internal/app/ml/config/templates" 2>/dev/null || true
 
 cd "$FRONTEND_DIR"
 npm ci --include=optional 2>/dev/null || npm install --include=optional

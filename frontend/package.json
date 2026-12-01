@@ -80,7 +80,7 @@
   },
   "build": {
     "appId": "com.duckmonitor.application",
-    "compression": "maximum",
+    "compression": "normal",
     "asar": true,
     "npmRebuild": false,
     "buildDependenciesFromSource": false,

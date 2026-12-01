@@ -133,8 +133,10 @@ class VideoInferenceService:
         global _shared_tray_counter
         if _shared_tray_counter is not None:
             return _shared_tray_counter
+        from app.core.app_paths import get_writable_traycount_config_path
+        runtime_cfg = get_writable_traycount_config_path(config_path)
         logger.info("Initializing a fresh TrayCounter instance for video session...")
-        tray_counter = TrayCounter(config_path)
+        tray_counter = TrayCounter(runtime_cfg)
         tray_counter.load_model()
         _shared_tray_counter = tray_counter
         return tray_counter

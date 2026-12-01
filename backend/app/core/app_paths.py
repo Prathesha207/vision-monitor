@@ -156,6 +156,53 @@ def get_ml_session_config_dir() -> Path:
     return cfg_dir
 
 
+def get_writable_traycount_config_path(source_config_path: str) -> str:
+    """Return a writable TrayCount config YAML path with absolute weight paths
+    and a writable templates directory inside APP_DIR.
+
+    Prevents [Errno 30] Read-only file system / PermissionError when running
+    inside read-only AppImage mounts, .deb (/opt), or Windows Program Files.
+    """
+    src = Path(source_config_path).resolve()
+    if not src.is_file():
+        return str(src)
+
+    try:
+        import yaml
+
+        with open(src, "r", encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh) or {}
+
+        base_dir = src.parent
+        weights = cfg.get("weights")
+        if isinstance(weights, dict):
+            resolved_weights = {}
+            for key, rel_path in weights.items():
+                if isinstance(rel_path, str) and rel_path.strip():
+                    wp = Path(rel_path)
+                    if not wp.is_absolute():
+                        wp = (base_dir / wp).resolve()
+                    resolved_weights[key] = str(wp)
+                else:
+                    resolved_weights[key] = rel_path
+            cfg["weights"] = resolved_weights
+
+        templates_dir = APP_DIR / "templates"
+        templates_dir.mkdir(parents=True, exist_ok=True)
+        out_cfg = cfg.get("output")
+        if not isinstance(out_cfg, dict):
+            out_cfg = {}
+        out_cfg["templates_dir"] = str(templates_dir.resolve())
+        cfg["output"] = out_cfg
+
+        runtime_cfg_path = get_ml_session_config_dir() / "traycount_runtime.yaml"
+        with open(runtime_cfg_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(cfg, fh, sort_keys=False)
+        return str(runtime_cfg_path)
+    except Exception:
+        return str(src)
+
+
 def get_logs_dir() -> Path:
     """Return logs directory: project root 'logs' during development, APP_DIR 'logs' in production/frozen."""
     if getattr(sys, "frozen", False):
