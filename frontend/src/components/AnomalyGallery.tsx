@@ -161,7 +161,7 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
     <div
       onClick={handleClick}
       className={`flex flex-col h-full w-full rounded-md overflow-hidden shadow-2xs group cursor-pointer transition-colors min-h-0 select-none relative ${borderClasses}`}
-      title={`#${duck.id} ${duck.species} (${(duck.confidence * 100).toFixed(0)}%) - ${isMissing ? 'MISSING' : isFalseMask ? 'EXCESS MASK / FALSE MASK' : isExcess ? 'EXCESS DUCK' : isNew ? 'NEW DETECTION' : isOther ? 'OTHER SPECIES' : isCountMismatch ? 'COUNT MISMATCH' : 'NORMAL'
+      title={`#${duck.id} ${duck.species === 'Unknown' ? 'Non-duck' : duck.species} (${(duck.confidence * 100).toFixed(0)}%) - ${isMissing ? 'MISSING' : isFalseMask ? 'EXCESS MASK / FALSE MASK' : isExcess ? 'EXCESS DUCK' : isNew ? 'NEW DETECTION' : isOther ? 'OTHER SPECIES' : isCountMismatch ? 'COUNT MISMATCH' : 'NORMAL'
         }`}
     >
       <div className="relative w-full flex-1 min-h-0 overflow-hidden bg-stone-800 flex items-center justify-center">

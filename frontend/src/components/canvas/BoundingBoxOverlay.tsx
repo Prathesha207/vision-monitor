@@ -171,7 +171,7 @@ export const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
                         ? (duck.statusEvent === 'added' || duck.id.startsWith('unbound') || duck.id.startsWith('extra')
                             ? (duck.id.startsWith('unbound') || duck.id.startsWith('extra') ? 'EXCESS DUCK' : `#${duck.id} EXCESS`)
                             : `#${duck.id}`)
-                        : (duck.species || 'Unknown')}
+                        : duck.species === 'Unknown' ? 'NON-DUCK' : duck.species}
                     </span>
                   ) : (
                     `#${duck.id}`

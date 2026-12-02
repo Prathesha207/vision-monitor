@@ -42,7 +42,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({ isOpen, onClose }) => {
             <li>• <strong className="text-[var(--text-primary)]">Detected = Expected:</strong> Status is <span className="text-[var(--status-normal-text)] font-bold">NORMAL ✓</span></li>
             <li>• <strong className="text-[var(--text-primary)]">Detected &gt; Expected:</strong> Triggers <span className="text-[var(--status-anomaly-text)] font-bold">ANOMALY (+Count Drift)</span></li>
             <li>• <strong className="text-[var(--text-primary)]">Detected &lt; Expected:</strong> Triggers <span className="text-[var(--status-anomaly-text)] font-bold">ANOMALY (Missing Ducks)</span></li>
-            <li>• <strong className="text-[var(--text-primary)]">Foreign Species:</strong> (Unknown, Heron, Predator) triggers instant <span className="text-[var(--status-anomaly-text)] font-bold">ANOMALY Alert</span>.</li>
+            <li>• <strong className="text-[var(--text-primary)]">Non-duck object:</strong> The model classifies it as non-duck but does not identify its exact species; it triggers an <span className="text-[var(--status-anomaly-text)] font-bold">ANOMALY Alert</span>.</li>
           </ul>
         </div>
 

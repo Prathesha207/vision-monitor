@@ -543,7 +543,9 @@ class VideoInferenceService:
                 session["stats"]["output_file"] = output_path
                 
                 frame_idx = 0
-                start_time = time.time()
+                ml_frames_counted = 0
+                ml_total_time_s = 0.0
+                start_time = time.perf_counter()
                 consecutive_failures = 0
                 pending = None
                 max_consecutive_failures = 30
@@ -635,11 +637,13 @@ class VideoInferenceService:
                 writer_thread.start()
 
                 def _infer_and_draw(engine, frame_in, need_draw: bool):
+                    t_ml_start = time.perf_counter()
                     if torch is not None:
                         with torch.inference_mode():
                             res = engine.process_frame(frame_in)
                     else:
                         res = engine.process_frame(frame_in)
+                    ml_frame_s = time.perf_counter() - t_ml_start
                     drawn = None
                     if need_draw:
                         try:
@@ -647,7 +651,7 @@ class VideoInferenceService:
                         except Exception as draw_err:
                             logger.warning(f"TrayCounter draw failed on video frame: {draw_err}")
                             drawn = frame_in
-                    return res, drawn
+                    return res, drawn, ml_frame_s
 
                 while not session["stop_event"].is_set() and self._is_current_run(session_id, run_seq):
                     ret, frame = await loop.run_in_executor(self._io_executor, read_queue.get)
@@ -675,7 +679,7 @@ class VideoInferenceService:
                     if frame_idx % 50 == 0:
                         logger.info(
                             f"Session {session_id}: heartbeat -- frame {frame_idx}/{total_frames} "
-                            f"({round(time.time() - start_time, 1)}s elapsed)"
+                            f"({round(time.perf_counter() - start_time, 1)}s elapsed)"
                         )
 
                     # Run heavy ML inference (+ optional overlay draw for MP4) in background thread
@@ -684,10 +688,13 @@ class VideoInferenceService:
                         pending = loop.run_in_executor(
                             self._ml_executor, _infer_and_draw, tray_counter, frame, out_writer is not None
                         )
-                        result, drawn_out = await asyncio.wait_for(
+                        result, drawn_out, ml_frame_s = await asyncio.wait_for(
                             pending,
                             timeout=per_frame_timeout_s,
                         )
+                        if ml_frame_s > 0:
+                            ml_frames_counted += 1
+                            ml_total_time_s += ml_frame_s
                         if drawn_out is not None:
                             annotated_frame = drawn_out
                         if not self._is_current_run(session_id, run_seq):
@@ -912,8 +919,8 @@ class VideoInferenceService:
                             thumb_entries_by_id[toy_id] = thumb_entry
                             session["stats"]["thumbnails"].append(thumb_entry)
 
-                    elapsed  = time.time() - start_time
-                    fps      = frame_idx / elapsed if elapsed > 0 else 0
+                    elapsed = time.perf_counter() - start_time
+                    fps = frame_idx / elapsed if elapsed > 0 else 0
                     if total_frames > 0 and frame_idx < total_frames:
                         progress = min(99.0, round((frame_idx / total_frames) * 100, 1))
                     elif total_frames > 0 and frame_idx >= total_frames:
@@ -929,8 +936,7 @@ class VideoInferenceService:
                         latency_val = raw_latency
                     else:
                         latency_val = 0
-                    raw_ml_fps = result.get("fps")
-                    ml_fps = round(raw_ml_fps, 1) if isinstance(raw_ml_fps, (int, float)) else 0.0
+                    ml_fps = round(ml_frames_counted / ml_total_time_s, 1) if ml_total_time_s > 0 else 0.0
 
                     session["stats"].update({
                         "status":                 status,
@@ -986,6 +992,15 @@ class VideoInferenceService:
                     if frame_idx > 0:
                         session["stats"]["total_frames"] = frame_idx
                         session["stats"]["frames_processed"] = frame_idx
+
+                # Finalize full-run (non-rolling) overall application FPS and ML FPS
+                final_elapsed = time.perf_counter() - start_time
+                if frame_idx > 0 and final_elapsed > 0:
+                    final_overall_fps = round(frame_idx / final_elapsed, 1)
+                    session["stats"]["fps"] = final_overall_fps
+                    session["stats"]["overall_fps"] = final_overall_fps
+                if ml_frames_counted > 0 and ml_total_time_s > 0:
+                    session["stats"]["ml_fps"] = round(ml_frames_counted / ml_total_time_s, 1)
 
                 # Persist the final frame on disk so get_last_frame can serve it even across reloads
                 last_bytes = session.get("last_frame_bytes")
