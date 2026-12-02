@@ -181,6 +181,8 @@ class VideoInferenceService:
                 "total_frames": 0,
                 "progress": 0.0,
                 "fps": 0.0,
+                "ml_fps": 0.0,
+                "overall_fps": 0.0,
                 "detected_duck_count": 0,
                 "expected_duck_count": expected_ducks,
                 "other_count": 0,
@@ -927,6 +929,8 @@ class VideoInferenceService:
                         latency_val = raw_latency
                     else:
                         latency_val = 0
+                    raw_ml_fps = result.get("fps")
+                    ml_fps = round(raw_ml_fps, 1) if isinstance(raw_ml_fps, (int, float)) else 0.0
 
                     session["stats"].update({
                         "status":                 status,
@@ -934,6 +938,8 @@ class VideoInferenceService:
                         "frame":                  result.get("frame_index", frame_idx),
                         "progress":               round(progress, 1),
                         "fps":                    round(fps, 1),
+                        "ml_fps":                 ml_fps,
+                        "overall_fps":             round(fps, 1),
                         "latency_ms":             latency_val,
                         "latency_breakdown":      raw_latency,
                         "detected_duck_count":    detected_ducks,

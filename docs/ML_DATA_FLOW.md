@@ -39,6 +39,14 @@ GET /video/status/{session_id}  (repeated by App.tsx)
 
 The polling interval is adjusted from the `fps` value returned by the backend. A session can also expose its annotated video through `GET /video/stream/{session_id}` as an MJPEG stream.
 
+Uploaded-video FPS fields have distinct meanings:
+
+- `ml_fps` is the ML pipeline's rolling inference FPS, reported by TrayCounter.
+- `overall_fps` is processed frames divided by elapsed session time, including decoding, inference, and output I/O.
+- `fps` remains an alias for `overall_fps` for compatibility with existing frontend consumers.
+
+The completed session summary in `results.json` contains these same fields.
+
 ## Result shape
 
 A typical inference update looks like this:
