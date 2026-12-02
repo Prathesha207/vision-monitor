@@ -2,7 +2,7 @@
 # Values copied from the project config (configs/autolabel_v2.yaml, 2026-11-18); comments kept.
 
 weights:                           # the 4 model files (relative to this config file)
-  toy_model: ../weights/best_seg_v5b_ft.pt      # 2026-11-29 v5b = v5 trained 15 more epochs on the frames where v5 merged / crossed masks (the ONLY difference to config.yaml)
+  toy_model: ../weights/best_seg_v5b_ft.pt      # v5b (v5 trained 15 more epochs on the frames where v5 merged / crossed masks) - the model in use. 1.4.2 ships this one config only
   person_model: ../weights/yolo11m-seg.pt       # COCO person segmentation = arms + hands in the tray
   hand_model: ../weights/hand_landmarker.task   # MediaPipe hand landmarker
   embed_model: ../weights/dinov2_vits14.safetensors   # DINOv2 ViT-S/14 (timm) - tells same-coloured toys apart
@@ -96,6 +96,12 @@ runtime:
     person_small: true             # ON 2026-11-29. the person model (arm check) at person_imgsz, masks at its own size, tray zone drawn at that
     person_imgsz: 640              # size (was 1024 + full-size masks): Spark person 52 -> ~10 ms in the app
     parallel_hands: true           # ON 2026-11-29. MediaPipe hands (CPU) runs while the GPU models run (same result; Spark 18-25 ms hidden)
+    cleanup_half: true             # 1.4.2 (2026-12-02): toy_cleanup on the half-size masks it decides on anyway - same masks out
+                                   # (checked on 2,997 frames: 0 different; laptop 22.8 -> 12.2 ms). false = as 1.4.1
+    overlap_windows: true          # 1.4.2: display.deep_overlap on each toy pair's own window - same result (4,200 frames: 0 different;
+                                   # laptop 4.1 -> 0.4 ms). false = as 1.4.1
+    parts_tray_box: true           # 1.4.2: display.parts colour search only inside the tray's box - same result (4,200 frames: 0 different;
+                                   # laptop 8.6 -> 5.5 ms). false = as 1.4.1
   id_recheck:                      # Fix 3 (2026-11-28, 14-41 2nd hand: pug #2 <-> cow duck #3 swapped). IDs given by LOOK ONLY after a
     use: true                      # hand (toys moved, no tray turn) are checked again delay_s later, with the views each toy showed
     delay_s: 4.0                   # SINCE the decision vs its look from before the hand; two toys of one kind that fit swapped
@@ -263,6 +269,8 @@ runtime:
     box_gap: 14
     box_margin: 20
     box_alpha: 0.6                 # counts box darkness
+    show_fps: true                 # 1.4.2: draw() also writes "<fps> fps" in a box at the top right = r["fps"] (TrayCount's own process_frame
+                                   # speed over the last output.fps_window frames). Drawing only - counts / IDs / speed unchanged. false = no box
     banner_scale: 1.4              # pause banner text size
     banner_margin: 40              # pause banner distance from the bottom edge
     show_tray: true                # draw the tray outline (the ROI) - only on frames where it is clean, see the next setting
