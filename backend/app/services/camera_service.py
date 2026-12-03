@@ -67,12 +67,6 @@ def _apply_camera_control_rules(camera: Camera, explicit_keys: set[str] | None =
     if isinstance(camera.recording_video_path, str):
         stripped = camera.recording_video_path.strip()
         camera.recording_video_path = stripped if stripped else None
-    if isinstance(camera.recording_video_path, str):
-        stripped = camera.recording_video_path.strip()
-        camera.recording_video_path = stripped if stripped else None
-    if isinstance(camera.recording_video_path, str):
-        stripped = camera.recording_video_path.strip()
-        camera.recording_video_path = stripped if stripped else None
 
 
 def create_camera(db: Session, data: CameraCreate):
@@ -302,10 +296,6 @@ def get_camera_config(db: Session):
     return db.query(Camera).order_by(Camera.id.desc()).first()
 
 
-def get_inference_config(db: Session):
-    return {"mode": "production"}
-
-
 def update_inference_mode(db: Session, mode: str):
     return {"message": "Inference mode updated", "mode": mode}
 
@@ -343,16 +333,6 @@ def update_basic_config(db: Session, data: BasicConfigUpdate):
                 for key, value in cam_data.items():
                     setattr(camera, key, value)
             _apply_camera_control_rules(camera, set(cam_data.keys()))
-
-        # =========================================================
-        # TRAINING
-        # =========================================================
-        
-
-        # =========================================================
-        # INFERENCE
-        # =========================================================
-        
 
         db.commit()
 

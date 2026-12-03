@@ -17,178 +17,83 @@ Main functions:
 - `get_session_status(session_id)`
 - `update_expected_ducks(session_id, new_count)`
 - `clear_session(session_id)`
-- `reset_session_for_next_video(session_id)`
 """
 
-import os
-import sys
-import time
-import logging
 import threading
-import yaml
-from typing import Dict, Any, Optional, Tuple
+import time
+from typing import Any, Dict, Optional, Tuple
 
-try:
-    from traycount import TrayCounter
-except ImportError:
-    TrayCounter = None
-
-from app.ml import app_state  # shared GPU mutual-exclusion flag (video vs camera vs training)
 from app.ml.ml_result_utils import (
-    accumulate_id_events,
-    apply_id_event_thumbnails,
-    resolve_cached_thumb_uri,
-    sync_thumbnail_gallery,
+    TrayCounter,
+    TrayCounterSession,
 )
-try:
-    import torch
-except ImportError:
-    torch = None
 
 from app.core.logger import setup_logger
 
 logger = setup_logger("camera-inference")
 
-_shared_tray_counter: Optional[Any] = None
-
-def _set_camera_tray_counter(engine: Any) -> None:
-    global _shared_tray_counter
-    _shared_tray_counter = engine
-    logger.info("[CAMERA] Shared TrayCounter registered successfully.")
-
-# Backward compatibility alias
-_set_camera_analyzer = _set_camera_tray_counter
-
-
-import time
-
-_cuda_operational_cached = None
-
-def is_cuda_operational() -> bool:
-    """Verifies that PyTorch can actually execute CUDA kernels on GPU 0,
-    rather than just checking if the driver library is queryable."""
-    global _cuda_operational_cached
-    if _cuda_operational_cached is not None:
-        return _cuda_operational_cached
-    if torch is None:
-        return False
-
-    if not (torch.cuda.is_available() and torch.cuda.device_count() > 0):
-        return False
-
-    for attempt in range(1, 4):
-        try:
-            if not torch.cuda.is_initialized():
-                torch.cuda.init()
-            torch.cuda.set_device(0)
-            
-            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-                torch.backends.cuda.matmul.allow_tf32 = True
-            if hasattr(torch.backends, "cudnn"):
-                torch.backends.cudnn.allow_tf32 = True
-                torch.backends.cudnn.benchmark = True
-
-            t = torch.zeros((1, 1), device="cuda:0")
-            _ = t + 1.0
-            del t
-            torch.cuda.synchronize(0)
-            _cuda_operational_cached = True
-            return True
-        except Exception as e:
-            logger.warning(f"CUDA initialization attempt {attempt}/3 encountered: {e}. Retrying...")
-            time.sleep(0.3)
-            
-    logger.error("CUDA is present but kernel execution failed after 3 attempts; falling back to CPU.")
-    _cuda_operational_cached = False
-    return False
-
-_ML_DIR = os.path.dirname(os.path.abspath(__file__))
-_candidates = [
-    os.path.join(_ML_DIR, "config", "config.yaml"),
-    os.path.join(_ML_DIR, "config.yaml"),
-    os.path.join(os.path.dirname(_ML_DIR), "config.yaml"),
-]
-if getattr(sys, "_MEIPASS", None):
-    _candidates.insert(0, os.path.join(sys._MEIPASS, "app", "ml", "config", "config.yaml"))
-    _candidates.insert(1, os.path.join(sys._MEIPASS, "app", "ml", "config.yaml"))
-_CONFIG_PATH = next((c for c in _candidates if os.path.exists(c)), _candidates[0])
 _SESSION_IDLE_TIMEOUT_SEC = 300
 
 _sessions: Dict[str, Dict[str, Any]] = {}
-
+_expected_counts: Dict[str, int] = {}
 _sessions_lock = threading.Lock()
 
-# Shared DuckAnalyzer instance: loaded once at app startup (by main.py lifespan)
-# and reused for every camera session. Each session resets the analyzer state
-# (anchor, trackers, warmup) but keeps the YOLO weights in GPU memory.
-# If startup preload hasn't run yet (dev mode, or preload failed), falls back
-# to per-session construction (original behavior).
+
+def _release_session_entry(session_id: str, session: Dict[str, Any]) -> None:
+    if "expected_duck_count" in session:
+        _expected_counts[session_id] = session["expected_duck_count"]
 
 
-def _get_or_create_session(session_id: str, expected_duck_count: int,
-                            original_filename: Optional[str]) -> Dict[str, Any]:
+def _get_or_create_session(
+    session_id: str,
+    expected_duck_count: int,
+    original_filename: Optional[str],
+    fps: float = 30.0,
+) -> Dict[str, Any]:
     # Fast path: session already exists, no need to touch the lock at all.
     existing = _sessions.get(session_id)
-    if existing is not None and "tray_counter" in existing:
+    if existing is not None:
         return existing
 
+    # Load shared TrayCounter outside _sessions_lock so first-time model load
+    # never stalls update_expected_ducks or clear_session.
+    effective_fps = float(fps) if fps and fps > 0 else 30.0
+    ml_session = TrayCounterSession(
+        session_id=session_id,
+        expected_duck_count=expected_duck_count,
+        fps=effective_fps,
+    )
+
     with _sessions_lock:
-        if session_id in _sessions and "tray_counter" in _sessions[session_id]:
+        if session_id in _sessions:
             return _sessions[session_id]
-        
-        # If there is a shell session holding the expected count, grab it
-        shell = _sessions.get(session_id)
-        if shell and "expected_duck_count" in shell:
-            expected_duck_count = shell["expected_duck_count"]
 
-        if not os.path.isfile(_CONFIG_PATH):
-            raise RuntimeError(
-                f"config.yaml not found at {_CONFIG_PATH} -- camera inference needs "
-                "config.yaml.")
+        expected_duck_count = _expected_counts.get(session_id, expected_duck_count)
 
-        if not app_state.try_enter_inference("camera"):
-            active_kind = app_state.get_active_inference_kind()
-            if app_state.get_mode() == "TRAINING":
-                raise RuntimeError(
-                    "Training is in progress -- camera inference cannot start")
-            raise RuntimeError(
-                f"GPU is currently in use by {active_kind or 'another process'} "
-                "-- try again shortly")
+        # Since TrayCounter is a shared stateful engine, evict any prior camera session
+        # before resetting the engine for this new session_id.
+        for prev_id in list(_sessions.keys()):
+            prev_sess = _sessions.pop(prev_id, None)
+            if prev_sess is not None:
+                _release_session_entry(prev_id, prev_sess)
+                logger.info(f"Replaced previous camera session {prev_id} with {session_id}")
 
         try:
-            global _shared_tray_counter
-            if _shared_tray_counter is not None:
-                tray_counter = _shared_tray_counter
-            else:
-                from app.core.app_paths import get_writable_traycount_config_path
-                runtime_cfg = get_writable_traycount_config_path(_CONFIG_PATH)
-                logger.info(f"Creating fresh TrayCounter for camera session {session_id}.")
-                tray_counter = TrayCounter(runtime_cfg)
-                tray_counter.load_model()
-                _shared_tray_counter = tray_counter
-
-            logger.info(f"Resetting TrayCounter for camera session {session_id} (fps=30.0, expected={expected_duck_count})")
-            tray_counter.reset(fps=30.0, expected_duck_count=expected_duck_count, session=session_id)
-
+            logger.info(
+                f"Resetting TrayCounter for camera session {session_id} "
+                f"(fps={effective_fps}, expected={expected_duck_count})"
+            )
+            ml_session.reset(fps=effective_fps, expected_duck_count=expected_duck_count)
         except Exception as e:
             logger.error(f"Failed to initialize TrayCounter for camera: {e}", exc_info=True)
-            app_state.exit_inference("camera")
             raise
 
         session = {
-            "tray_counter": tray_counter,
-            "analyzer": tray_counter,  # compatibility alias
+            "ml_session": ml_session,
             "frames_processed": 0,
             "expected_duck_count": expected_duck_count,
             "original_filename": original_filename,
             "last_active": time.time(),
-            "inference_claimed": True,
-            "inference_lock": threading.Lock(),
-            "thumbnails": [],
-            "_thumb_entries_by_id": {},
-            "_thumb_uri_cache": {},
-            "_event_thumb_overrides": {},
-            "id_events": [],
         }
         _sessions[session_id] = session
         return session
@@ -206,284 +111,79 @@ def cleanup_stale_sessions(max_idle_seconds: int = _SESSION_IDLE_TIMEOUT_SEC) ->
         clear_session(sid)
 
 
-def run_inference(frame, session_id: str, expected_duck_count: int = 18,
-                   video_name: Optional[str] = None) -> Tuple[Dict[str, Any], Any]:
-    """
-    Returns (stats, raw_frame) as a TUPLE, not one dict -- stats is JSON-safe
-    on its own (no numpy arrays inside it), raw_frame is yours to encode/send
-    however your camera transport needs (matches what VideoInferenceService
-    does: stats go one way, pixels go a separate way).
-    """
+def run_inference(
+    frame,
+    session_id: str,
+    expected_duck_count: int = 18,
+    video_name: Optional[str] = None,
+    fps: float = 30.0,
+) -> Tuple[Dict[str, Any], Any]:
+    """Run one camera frame through TrayCounter and return (JSON-safe stats, raw_frame)."""
     if TrayCounter is None:
         logger.error("traycount package not installed.")
         return {"session_id": session_id, "status": "error",
                 "reasons": ["traycount package not installed"], "done": True}, None
 
-    if app_state.get_mode() == "TRAINING":
-        return {"session_id": session_id, "status": "paused",
-                "reasons": ["Training is in progress -- camera inference paused"],
-                "frames_processed": 0}, frame
-
     try:
-        session = _get_or_create_session(session_id, expected_duck_count, video_name)
+        session = _get_or_create_session(session_id, expected_duck_count, video_name, fps=fps)
     except RuntimeError as e:
         logger.warning(f"Could not start camera session {session_id}: {e}")
         return {"session_id": session_id, "status": "error",
                 "reasons": [str(e)], "frames_processed": 0}, frame
 
     session["last_active"] = time.time()
-    tray_counter = session["tray_counter"]
+    ml_session: TrayCounterSession = session["ml_session"]
     session["frames_processed"] += 1
 
-    t_infer_start = time.perf_counter()
     try:
-        inference_lock = session.get("inference_lock")
-        if torch is not None:
-            with torch.inference_mode():
-                if inference_lock:
-                    with inference_lock:
-                        result = tray_counter.process_frame(frame)
-                else:
-                    result = tray_counter.process_frame(frame)
-        else:
-            if inference_lock:
-                with inference_lock:
-                    result = tray_counter.process_frame(frame)
-            else:
-                result = tray_counter.process_frame(frame)
+        core, _, infer_s = ml_session.infer_frame(
+            frame, session["frames_processed"], draw=False
+        )
     except Exception as e:
         logger.error(f"Error in TrayCounter for session {session_id}: {e}", exc_info=True)
         return {"session_id": session_id, "status": "error",
                 "reasons": [str(e)], "frames_processed": session["frames_processed"]}, frame
 
-    infer_latency_ms = (time.perf_counter() - t_infer_start) * 1000
-    infer_fps = round(1000.0 / infer_latency_ms, 1) if infer_latency_ms > 0 else 0.0
-    # Callers (e.g. oak_camera_service) render detections on frontend/overlay separately, so skip unused draw(frame)
-    annotated_frame = frame
-
-    status = result.get("status", "NORMAL")
-    counts = result.get("counts") or {}
-    detected_ducks = counts.get("ducks", 0) if counts else session["expected_duck_count"]
-    detected_others = counts.get("non_ducks", 0) if counts else 0
-    missing_ids   = list(result.get("missing_ids", []))
-    missing_other_ids = list(result.get("missing_other_ids", []))
-    added_ids     = list(result.get("added_ids", []))
-    excess_ids    = list(result.get("excess_ids", []))
-    excess_count  = result.get("excess_count", len(excess_ids))
-    other_ids     = list(result.get("other_ids", []))
-    reasons       = list(result.get("reasons", []))
-    mask_anomalies = list(result.get("mask_anomalies", []))
-    false_mask_ids = [int(i) for m in mask_anomalies if m.get("type") == "false_mask" for i in m.get("ids", [])]
-    mask_missing_ids = [int(i) for m in mask_anomalies if m.get("type") == "mask_missing" for i in m.get("ids", [])]
-    hand_detected = bool(result.get("paused") or status == "HAND")
-    anchor_locked = bool(result.get("state") != "start" and status != "WARMING")
-    is_anomaly    = (status == "ANOMALY")
-
-    # 1. Collect all toy templates from TrayCounter (TrayCounter caches templates for every visible duck)
-    all_templates = {}
-    if hasattr(tray_counter, "templates"):
-        try:
-            all_templates = tray_counter.templates() or {}
-        except Exception:
-            all_templates = {}
-
-    raw_thumbs = {}
-    if isinstance(all_templates, dict):
-        for tid, tdata in all_templates.items():
-            if isinstance(tdata, dict) and tdata.get("b64"):
-                raw_thumbs[int(tid)] = tdata["b64"]
-            elif isinstance(tdata, str):
-                raw_thumbs[int(tid)] = tdata
-
-    frame_thumbs = result.get("thumbnails", {})
-    if isinstance(frame_thumbs, dict):
-        for tid, b64_val in frame_thumbs.items():
-            if b64_val:
-                raw_thumbs[int(tid)] = b64_val
-
-    # Include any image crops provided directly in mask_anomalies
-    for m in mask_anomalies:
-        m_img = m.get("image")
-        if m_img:
-            for fid in m.get("ids", []):
-                if int(fid) not in raw_thumbs:
-                    raw_thumbs[int(fid)] = m_img
-
-    # Mirror live crops from ID-change events into raw_thumbs so gallery cards always match Events
-    raw_id_events = result.get("id_events")
-    apply_id_event_thumbnails(raw_thumbs, raw_id_events, session.setdefault("_event_thumb_overrides", {}))
-
-    # Extract and accumulate traycount 1.3.1+/1.4.0 ID events (new, back, missing, swapped, rematched, sudden_jump)
-    id_events = session.setdefault("id_events", [])
-    accumulate_id_events(
-        id_events,
-        raw_id_events,
-        int(result.get("frame_index", session["frames_processed"])),
-        raw_thumbs,
-    )
-
-    # 2. Map toys to detections with computed bounding boxes for frontend
-    detections = []
-    toys = result.get("toys", [])
-    for t in toys:
-        outline = t.get("outline", [])
-        all_pts = [pt for poly in outline for pt in poly] if outline else []
-        if all_pts:
-            xs = [p[0] for p in all_pts]
-            ys = [p[1] for p in all_pts]
-            bbox = [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]
-        else:
-            c = t.get("center", [0, 0])
-            bbox = [c[0] - 20, c[1] - 20, c[0] + 20, c[1] + 20]
-        
-        toy_id = t.get("id")
-        is_duck = (t.get("kind") == "duck")
-        is_excess = toy_id in excess_ids
-        is_false_mask = toy_id in false_mask_ids
-        is_mask_missing = toy_id in mask_missing_ids
-        is_toy_anomaly = is_excess or (not is_duck) or (toy_id in other_ids) or is_false_mask or is_mask_missing
-
-        thumb_cache = session.setdefault("_thumb_uri_cache", {})
-        thumb_uri = resolve_cached_thumb_uri(toy_id, raw_thumbs.get(toy_id), thumb_cache)
-
-        detections.append({
-            "id": toy_id,
-            "species": "Duck" if is_duck else "Unknown",
-            "class_name": t.get("kind"),
-            "confidence": t.get("confidence", 0.9),
-            "bbox": bbox,
-            "outline": outline,
-            "isAnomaly": is_toy_anomaly,
-            "excess": is_excess,
-            "false_mask": is_false_mask,
-            "mask_anomaly": "false_mask" if is_false_mask else ("mask_missing" if is_mask_missing else None),
-            "provisional": not anchor_locked,
-            "thumbnail": thumb_uri,
-        })
-
-    # Inject mask anomalies (e.g. mask_missing where the toy has no mask and was omitted from toys)
-    for m in mask_anomalies:
-        m_box = m.get("box")
-        if not m_box or len(m_box) != 4:
-            continue
-        m_type = m.get("type")
-        for fid in m.get("ids", []):
-            fid_int = int(fid)
-            if not any(d.get("id") == fid_int for d in detections):
-                thumb_uri = resolve_cached_thumb_uri(fid_int, raw_thumbs.get(fid_int), session.setdefault("_thumb_uri_cache", {}))
-                detections.append({
-                    "id": fid_int,
-                    "species": "Duck",
-                    "class_name": "duck",
-                    "confidence": 0.0,
-                    "bbox": m_box,
-                    "outline": [],
-                    "isAnomaly": True,
-                    "excess": False,
-                    "false_mask": m_type == "false_mask",
-                    "mask_anomaly": m_type,
-                    "provisional": not anchor_locked,
-                    "thumbnail": thumb_uri,
-                })
-
-    # 3. Update session thumbnails and refresh if traycount 1.4.3 re-templated any moved/returned IDs
-    sync_thumbnail_gallery(
-        thumbnails_list=session["thumbnails"],
-        entries_by_id=session.setdefault("_thumb_entries_by_id", {}),
-        raw_thumbs=raw_thumbs,
-        thumb_cache=session.setdefault("_thumb_uri_cache", {}),
-        frame_idx=session["frames_processed"],
-        missing_ids=missing_ids,
-        missing_other_ids=missing_other_ids,
-        false_mask_ids=false_mask_ids,
-        mask_missing_ids=mask_missing_ids,
-        excess_ids=excess_ids,
-        added_ids=added_ids,
-        other_ids=other_ids,
-    )
+    infer_fps = round(1.0 / infer_s, 1) if infer_s > 0 else 0.0
 
     stats = {
-        "session_id":              session_id,
-        "original_filename":       session.get("original_filename"),
-        "status":                  status,
-        "frame":                   result.get("frame_index", session["frames_processed"]),
-        "frames_processed":        session["frames_processed"],
-        "fps":                     infer_fps if infer_fps > 0 else (result.get("fps") or 0),
-        "latency_ms":              (result.get("latency_ms", {}).get("total", infer_latency_ms) if isinstance(result.get("latency_ms"), dict) else (result.get("latency_ms") if result.get("latency_ms") is not None else infer_latency_ms)),
-        "latency_breakdown":       result.get("latency_ms"),
-        "detected_duck_count":     detected_ducks,
-        "expected_duck_count":     session["expected_duck_count"],
-        "other_count":             detected_others,
-        "detected_other_toy_count": detected_others,   # alias for older frontend code
-        "anchor_locked":           anchor_locked,
-        "hand_detected":           hand_detected,
-        "missing_ids":             missing_ids,
-        "missing_other_ids":       missing_other_ids,
-        "missing_count":           len(missing_ids),
-        "added_ids":               added_ids,
-        "added_count":             len(added_ids),
-        "excess_ids":              excess_ids,
-        "excess_count":            excess_count,
-        "other_ids":               other_ids,
-        "mask_anomalies":          mask_anomalies,
-        "id_events":               list(id_events),
-        "reasons":                 reasons,
-        "detections":              detections,
-        "thumbnails":              [dict(t) for t in session["thumbnails"]],
-        "is_anomaly_frame":        is_anomaly,
-        "video_width":             frame.shape[1],
-        "video_height":            frame.shape[0],
+        **core,
+        "session_id":        session_id,
+        "original_filename": session.get("original_filename"),
+        "frames_processed":  session["frames_processed"],
+        "fps":               infer_fps,
+        "thumbnails":        [dict(t) for t in ml_session.thumbnails],
+        "video_width":       frame.shape[1],
+        "video_height":      frame.shape[0],
     }
 
     session["last_stats"] = stats
-    return stats, annotated_frame
+    return stats, frame
 
 
 def get_session_status(session_id: str) -> Optional[Dict[str, Any]]:
     session = _sessions.get(session_id)
     if not session:
         return None
-    stats = session.get("last_stats")
-    if stats and isinstance(stats, dict):
-        import numpy as np
-        return {
-            k: v for k, v in stats.items()
-            if not k.startswith("_") and not isinstance(v, np.ndarray)
-        }
-    return stats
+    return session.get("last_stats")
 
 
 def update_expected_ducks(session_id: str, count: int) -> None:
     with _sessions_lock:
+        _expected_counts[session_id] = count
         session = _sessions.get(session_id)
         if not session:
-            _sessions[session_id] = {
-                "expected_duck_count": count,
-                "last_active": time.time()
-            }
             return
         session["expected_duck_count"] = count
         session["last_active"] = time.time()
-        tray_counter = session.get("tray_counter")
-        if tray_counter:
-            tray_counter.expected = count
-            tray_counter._expected_fixed = count
+        ml_session = session.get("ml_session")
+        if ml_session is not None:
+            ml_session.update_expected(count)
 
 
 def clear_session(session_id: str) -> None:
     with _sessions_lock:
         session = _sessions.pop(session_id, None)
         if session:
-            if session.get("inference_claimed"):
-                app_state.exit_inference("camera")
-            if "expected_duck_count" in session:
-                if session_id not in _sessions:
-                    _sessions[session_id] = {
-                        "expected_duck_count": session["expected_duck_count"],
-                        "last_active": time.time()
-                    }
+            _release_session_entry(session_id, session)
             logger.info(f"Cleared camera session {session_id}")
-
-
-def reset_session_for_next_video(session_id: str) -> None:
-    clear_session(session_id)

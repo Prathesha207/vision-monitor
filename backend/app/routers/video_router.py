@@ -1,9 +1,16 @@
-from typing import Optional
-import logging
-import tempfile
 import asyncio
-from fastapi import APIRouter, UploadFile, File, BackgroundTasks, Request, Form, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse, JSONResponse, Response
+import json
+import logging
+import os
+import subprocess
+import tempfile
+import time
+from typing import Optional
+
+import cv2
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse, Response
+from pydantic import BaseModel
 
 from app.ml.video_inference_service import video_inference_service, ml_inference_service
 from app.services.realtime_log_service import realtime_log_service
@@ -11,18 +18,41 @@ from app.services.realtime_log_service import realtime_log_service
 logger = logging.getLogger("video-router")
 router = APIRouter()
 
-import os
-import json
-import time
-import subprocess
-import imageio_ffmpeg
 
-def _get_registry_path() -> str:
+def _get_base_output_dir() -> str:
     try:
         from app.core.app_paths import get_ml_output_dir
-        base_output_dir = str(get_ml_output_dir())
+        return str(get_ml_output_dir())
     except Exception:
-        base_output_dir = os.path.join(tempfile.gettempdir(), "duck_monitor_output")
+        return os.path.join(tempfile.gettempdir(), "duck_monitor_output")
+
+
+def _probe_video_preview(video_path: str, seek_last: bool = False):
+    """Return (readable, total_frames, width, height, jpeg_bytes) for a video file."""
+    try:
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            cap.release()
+            return False, 0, 0, 0, None
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if seek_last and total > 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 2))
+        ret, frame = cap.read()
+        if seek_last and (not ret or frame is None):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, frame = cap.read()
+        cap.release()
+        if ret and frame is not None:
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            jpeg_bytes = buf.tobytes() if ok else None
+            return True, total, int(frame.shape[1]), int(frame.shape[0]), jpeg_bytes
+    except Exception as e:
+        logger.warning(f"OpenCV probe failed for {video_path}: {e}")
+    return False, 0, 0, 0, None
+
+
+def _get_registry_path() -> str:
+    base_output_dir = _get_base_output_dir()
     os.makedirs(base_output_dir, exist_ok=True)
     return os.path.join(base_output_dir, "sessions_registry.json")
 
@@ -80,10 +110,9 @@ async def upload_video(
         video_name = file.filename if file else (os.path.basename(file_path) if file_path else "video.mp4")
         is_camera_rec = is_camera_recording or bool(video_name and video_name.startswith("recorded_camera"))
         if is_camera_rec:
-            from app.ml import app_state
-            if app_state.get_active_inference_kind() == "camera":
+            from app.services.oak_camera_service import oak_camera_service
+            if oak_camera_service._inference_thread and oak_camera_service._inference_thread.is_alive():
                 try:
-                    from app.services.oak_camera_service import oak_camera_service
                     await asyncio.to_thread(oak_camera_service.stop_inference)
                 except Exception as e:
                     logger.warning(f"Failed to auto-stop camera inference on recording upload: {e}")
@@ -101,20 +130,10 @@ async def upload_video(
         if not target_fps or target_fps <= 0:
             target_fps = 30
 
-        # NEW: create_session() now raises RuntimeError while a training job
-        # owns the GPU -- surface that as 409 instead of letting it 500.
-        try:
-            session_id = ml_inference_service.create_session(expected_ducks, original_filename=video_name)
-        except RuntimeError as e:
-            return JSONResponse(status_code=409, content={"message": str(e)})
+        session_id = ml_inference_service.create_session(expected_ducks, original_filename=video_name)
 
         # Save uploaded video directly into its dedicated session folder under guaranteed writable output directory
-        try:
-            from app.core.app_paths import get_ml_output_dir
-            base_output_dir = str(get_ml_output_dir())
-        except Exception:
-            base_output_dir = os.path.join(tempfile.gettempdir(), "duck_monitor_output")
-        session_dir = os.path.join(base_output_dir, session_id)
+        session_dir = os.path.join(_get_base_output_dir(), session_id)
         os.makedirs(session_dir, exist_ok=True)
         
         ext = os.path.splitext(video_name)[1] or ".mp4"
@@ -166,22 +185,11 @@ async def upload_video(
         is_webm = raw_save_path.lower().endswith(".webm")
 
         if not is_webm:
-            try:
-                import cv2
-                cap = cv2.VideoCapture(raw_save_path)
-                if cap.isOpened():
-                    total_cnt = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                    ret, frame0 = cap.read()
-                    if ret and frame0 is not None and total_cnt > 0:
-                        can_read_directly = True
-                        frame_width = int(frame0.shape[1])
-                        frame_height = int(frame0.shape[0])
-                        _, buf = cv2.imencode(".jpg", frame0, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                        frame0_bytes = buf.tobytes()
-                        logger.info(f"[UPLOAD] OpenCV directly read video ({frame_width}x{frame_height}, {total_cnt} frames), skipping heavy transcode.")
-                cap.release()
-            except Exception as e:
-                logger.warning(f"Direct OpenCV probe failed: {e}")
+            readable, total_cnt, w, h, preview_bytes = _probe_video_preview(raw_save_path)
+            if readable and total_cnt > 0:
+                can_read_directly = True
+                frame_width, frame_height, frame0_bytes = w, h, preview_bytes
+                logger.info(f"[UPLOAD] OpenCV directly read video ({frame_width}x{frame_height}, {total_cnt} frames), skipping heavy transcode.")
 
         effective_inference_path = raw_save_path
         if can_read_directly:
@@ -198,23 +206,12 @@ async def upload_video(
                     raw_save_path = temp_upload_path
                     effective_inference_path = raw_save_path
                     logger.info(f"[DESKTOP ONEDRIVE FALLBACK] Saved uploaded stream to local temp: {raw_save_path}")
-                    try:
-                        import cv2
-                        cap = cv2.VideoCapture(raw_save_path)
-                        if cap.isOpened():
-                            total_cnt = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                            ret, frame0 = cap.read()
-                            if ret and frame0 is not None and total_cnt > 0:
-                                can_read_directly = True
-                                frame_width = int(frame0.shape[1])
-                                frame_height = int(frame0.shape[0])
-                                _, buf = cv2.imencode(".jpg", frame0, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                                frame0_bytes = buf.tobytes()
-                                browser_video_path = raw_save_path
-                                logger.info("[DESKTOP ONEDRIVE FALLBACK] Local temp copy verified readable by OpenCV.")
-                        cap.release()
-                    except Exception as probe_err:
-                        logger.warning(f"Fallback OpenCV probe failed: {probe_err}")
+                    readable, total_cnt, w, h, preview_bytes = _probe_video_preview(raw_save_path)
+                    if readable and total_cnt > 0:
+                        can_read_directly = True
+                        frame_width, frame_height, frame0_bytes = w, h, preview_bytes
+                        browser_video_path = raw_save_path
+                        logger.info("[DESKTOP ONEDRIVE FALLBACK] Local temp copy verified readable by OpenCV.")
             except Exception as fe:
                 logger.warning(f"Fallback write of uploaded file failed: {fe}")
 
@@ -251,18 +248,9 @@ async def upload_video(
                     result = await loop.run_in_executor(None, run_transcode)
                     if result.returncode == 0 and os.path.exists(browser_video_path) and os.path.getsize(browser_video_path) > 1000:
                         effective_inference_path = browser_video_path
-                        try:
-                            import cv2
-                            cap = cv2.VideoCapture(browser_video_path)
-                            ret, frame0 = cap.read()
-                            if ret and frame0 is not None:
-                                frame_width = int(frame0.shape[1])
-                                frame_height = int(frame0.shape[0])
-                                _, buf = cv2.imencode(".jpg", frame0, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                                frame0_bytes = buf.tobytes()
-                            cap.release()
-                        except Exception:
-                            pass
+                        readable, _, w, h, preview_bytes = _probe_video_preview(browser_video_path)
+                        if readable:
+                            frame_width, frame_height, frame0_bytes = w, h, preview_bytes
                         logger.info(f"[UPLOAD] Transcoded fallback cleanly to H.264 MP4: {browser_video_path}")
                     else:
                         logger.warning(f"ffmpeg transcode failed; using raw upload: {result.stderr}")
@@ -316,8 +304,6 @@ async def upload_video(
         realtime_log_service.add_log("video", "CRASH", f"Video upload failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to process video upload: {e}")
 
-from fastapi.responses import FileResponse
-
 @router.get("/raw/{session_id}")
 async def get_raw_video(session_id: str):
     try:
@@ -345,14 +331,11 @@ async def _ensure_session_exists(session_id: str):
         if v_path and os.path.exists(v_path):
             return session
 
-    try:
-        from app.core.app_paths import get_ml_output_dir, get_desktop_dir, get_inference_results_base_dir
-        base_output_dir = str(get_ml_output_dir())
-    except Exception:
-        base_output_dir = os.path.join(tempfile.gettempdir(), "duck_monitor_output")
+    base_output_dir = _get_base_output_dir()
     session_dir = os.path.join(base_output_dir, session_id)
     if not os.path.isdir(session_dir):
         try:
+            from app.core.app_paths import get_desktop_dir, get_inference_results_base_dir
             for archive_base in (get_inference_results_base_dir(), get_desktop_dir() / "inference_results"):
                 if archive_base.exists():
                     for date_folder in sorted(archive_base.iterdir(), reverse=True):
@@ -469,7 +452,12 @@ async def _ensure_session_exists(session_id: str):
         if not browser_video_path or not os.path.exists(browser_video_path):
             browser_video_path = video_file
 
-        ml_inference_service.create_session(expected_ducks=expected_ducks, original_filename=orig_fn, session_id=session_id)
+        ml_inference_service.create_session(
+            expected_ducks=expected_ducks,
+            original_filename=orig_fn,
+            session_id=session_id,
+            stop_existing=False,
+        )
         session = ml_inference_service.sessions.get(session_id)
         if session:
             session["session_dir"] = session_dir
@@ -496,17 +484,16 @@ async def _ensure_session_exists(session_id: str):
     return None
 
 @router.post("/start/{session_id}")
-async def start_video_inference(session_id: str, background_tasks: BackgroundTasks):
+async def start_video_inference(session_id: str):
     try:
         session = await _ensure_session_exists(session_id)
         if not session:
             return JSONResponse(status_code=404, content={"message": "Session not found."})
         
-        # Ensure any holding camera inference claims are cleanly released
-        from app.ml import app_state
-        if app_state.get_active_inference_kind() == "camera":
+        # Ensure any active camera inference is cleanly stopped before starting a video run
+        from app.services.oak_camera_service import oak_camera_service
+        if oak_camera_service._inference_thread and oak_camera_service._inference_thread.is_alive():
             try:
-                from app.services.oak_camera_service import oak_camera_service
                 await asyncio.to_thread(oak_camera_service.stop_inference)
             except Exception as e:
                 logger.warning(f"Auto-stopping camera inference before starting video run: {e}")
@@ -550,7 +537,7 @@ async def start_video_inference(session_id: str, background_tasks: BackgroundTas
         raise HTTPException(status_code=500, detail=f"Failed to start video inference: {e}")
 
 @router.get("/stream/{session_id}")
-async def stream_video(session_id: str, request: Request):
+async def stream_video(session_id: str):
     try:
         await _ensure_session_exists(session_id)
         status = ml_inference_service.get_status(session_id)
@@ -608,15 +595,19 @@ async def stop_video(session_id: str):
         realtime_log_service.add_log("video", "CRASH", f"Stop video inference failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to stop video inference: {e}")
 
+async def _clear_or_reset_video_session(session_id: str, status_label: str):
+    session = await _ensure_session_exists(session_id)
+    if session:
+        await ml_inference_service.stop_session(session_id, timeout=3.0)
+        ml_inference_service.clear_session_files(session_id)
+        ml_inference_service.sessions.pop(session_id, None)
+    return {"status": status_label, "session_id": session_id}
+
+
 @router.post("/clear/{session_id}")
 async def clear_video_session(session_id: str):
     try:
-        session = await _ensure_session_exists(session_id)
-        if session:
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-            ml_inference_service.clear_session_files(session_id)
-            ml_inference_service.sessions.pop(session_id, None)
-        return {"status": "cleared", "session_id": session_id}
+        return await _clear_or_reset_video_session(session_id, "cleared")
     except HTTPException:
         raise
     except Exception as e:
@@ -624,26 +615,11 @@ async def clear_video_session(session_id: str):
         realtime_log_service.add_log("video", "CRASH", f"Clear video session failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to clear video session: {e}")
 
+
 @router.post("/reset/{session_id}")
 async def reset_video_session(session_id: str):
     try:
-        session = await _ensure_session_exists(session_id)
-        if session:
-            # 1. Stop the task fully and await it (bounded -- see stop_session docstring)
-            await ml_inference_service.stop_session(session_id, timeout=3.0)
-            # 2. Release resources natively
-            if "analyzer" in session and session["analyzer"] is not None:
-                try:
-                    if hasattr(session["analyzer"], "model") and session["analyzer"].model is not None:
-                        session["analyzer"].model.predictor = None
-                except:
-                    pass
-                session["analyzer"] = None
-            # 3. Clear temp files
-            ml_inference_service.clear_session_files(session_id)
-            # 4. Remove session from memory
-            ml_inference_service.sessions.pop(session_id, None)
-        return {"status": "reset", "session_id": session_id}
+        return await _clear_or_reset_video_session(session_id, "reset")
     except HTTPException:
         raise
     except Exception as e:
@@ -658,12 +634,7 @@ async def get_last_frame(session_id: str):
         frame_bytes = session.get("last_frame_bytes") if session else None
         
         if not frame_bytes:
-            try:
-                from app.core.app_paths import get_ml_output_dir
-                base_output_dir = str(get_ml_output_dir())
-            except Exception:
-                base_output_dir = os.path.join(tempfile.gettempdir(), "duck_monitor_output")
-            session_dir = os.path.join(base_output_dir, session_id)
+            session_dir = os.path.join(_get_base_output_dir(), session_id)
             
             # 1. Check last_frame.jpg
             last_frame_file = os.path.join(session_dir, "last_frame.jpg")
@@ -724,25 +695,12 @@ async def get_last_frame(session_id: str):
                     pass
 
                 for video_path in potential_videos:
-                    try:
-                        import cv2
-                        cap = cv2.VideoCapture(video_path)
-                        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                        if total > 1:
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 2))
-                        ret, frame0 = cap.read()
-                        if not ret or frame0 is None:
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                            ret, frame0 = cap.read()
-                        cap.release()
-                        if ret and frame0 is not None:
-                            _, buf = cv2.imencode(".jpg", frame0, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                            frame_bytes = buf.tobytes()
-                            if session:
-                                session["last_frame_bytes"] = frame_bytes
-                            break
-                    except Exception as e:
-                        logger.warning(f"Failed to extract frame from {video_path}: {e}")
+                    readable, _, _, _, preview_bytes = _probe_video_preview(video_path, seek_last=True)
+                    if readable and preview_bytes:
+                        frame_bytes = preview_bytes
+                        if session:
+                            session["last_frame_bytes"] = frame_bytes
+                        break
 
         if not frame_bytes:
             return JSONResponse(status_code=404, content={"message": "No frame available."})
@@ -758,7 +716,6 @@ async def get_last_frame(session_id: str):
         realtime_log_service.add_log("video", "CRASH", f"Get last frame failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to get last frame: {e}")
 
-from pydantic import BaseModel
 
 class ExpectedCountUpdate(BaseModel):
     count: int
@@ -785,7 +742,7 @@ class StartPathInferenceRequest(BaseModel):
     expected_ducks: int = 18
 
 @router.post("/inference/path")
-async def start_path_inference(data: StartPathInferenceRequest, background_tasks: BackgroundTasks):
+async def start_path_inference(data: StartPathInferenceRequest):
     try:
         video_path = os.path.abspath(data.video_path.strip('"').strip("'"))
         if not os.path.exists(video_path) or not os.path.isfile(video_path):
@@ -797,19 +754,11 @@ async def start_path_inference(data: StartPathInferenceRequest, background_tasks
             return JSONResponse(status_code=400, content={"message": f"Unsupported video extension: {ext}"})
 
         filename = os.path.basename(video_path)
-        try:
-            session_id = ml_inference_service.create_session(data.expected_ducks, original_filename=filename)
-        except RuntimeError as e:
-            return JSONResponse(status_code=409, content={"message": str(e)})
+        session_id = ml_inference_service.create_session(data.expected_ducks, original_filename=filename)
 
         session = ml_inference_service.sessions.get(session_id)
         if session:
-            try:
-                from app.core.app_paths import get_ml_output_dir
-                base_output_dir = str(get_ml_output_dir())
-            except Exception:
-                base_output_dir = os.path.join(tempfile.gettempdir(), "duck_monitor_output")
-            session_dir = os.path.join(base_output_dir, session_id)
+            session_dir = os.path.join(_get_base_output_dir(), session_id)
             os.makedirs(session_dir, exist_ok=True)
 
             session["session_dir"] = session_dir
@@ -818,18 +767,12 @@ async def start_path_inference(data: StartPathInferenceRequest, background_tasks
             session["temp_file"] = video_path
             session["status"] = "ready"
             session["stats"]["status"] = "ready"
-            try:
-                import cv2
-                cap = cv2.VideoCapture(video_path)
-                ret, frame0 = cap.read()
-                if ret and frame0 is not None:
-                    _, buf = cv2.imencode(".jpg", frame0, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                    session["last_frame_bytes"] = buf.tobytes()
-                    session["stats"]["video_width"] = int(frame0.shape[1])
-                    session["stats"]["video_height"] = int(frame0.shape[0])
-                cap.release()
-            except Exception as e:
-                logger.warning(f"Could not pre-extract first frame from {video_path}: {e}")
+            readable, _, w, h, preview_bytes = _probe_video_preview(video_path)
+            if readable:
+                if preview_bytes:
+                    session["last_frame_bytes"] = preview_bytes
+                session["stats"]["video_width"] = w
+                session["stats"]["video_height"] = h
 
             _save_session_meta(
                 session_id=session_id,

@@ -24,94 +24,22 @@ import asyncio
 import base64
 import os
 import queue
-import sys
 import threading
 import time
 import uuid
-import logging
-import yaml
 from typing import Dict, Any, Optional
 import cv2
 
 import concurrent.futures
 
-try:
-    from traycount import TrayCounter
-except ImportError:
-    TrayCounter = None
-
-try:
-    import torch
-except ImportError:
-    torch = None
-
-from app.ml import app_state  # shared GPU mutual-exclusion flag with training_service.py
-                               # AND with camera_inference_service.py (video vs camera)
 from app.ml.ml_result_utils import (
-    accumulate_id_events,
-    apply_id_event_thumbnails,
-    resolve_cached_thumb_uri,
-    sync_thumbnail_gallery,
+    TrayCounter,
+    TrayCounterSession,
 )
 from app.core.logger import setup_logger
 
 logger = setup_logger("video-inference")
 
-_shared_tray_counter: Optional[Any] = None
-
-def _set_shared_tray_counter(engine: Any) -> None:
-    global _shared_tray_counter
-    _shared_tray_counter = engine
-    logger.info("[VIDEO] Shared TrayCounter registered successfully.")
-
-# Backward compatibility alias
-_set_shared_analyzer = _set_shared_tray_counter
-
-
-import time
-
-_cuda_operational_cached = None
-
-def is_cuda_operational() -> bool:
-    """Verifies that PyTorch can actually execute CUDA kernels on GPU 0,
-    rather than just checking if the driver library is queryable."""
-    global _cuda_operational_cached
-    if _cuda_operational_cached is not None:
-        return _cuda_operational_cached
-    if torch is None:
-        return False
-
-    if not (torch.cuda.is_available() and torch.cuda.device_count() > 0):
-        # Do not log here on every call; setup scripts handle the "no cuda" warning
-        return False
-
-    # Robust retry loop to wake up GPU from power-saving / D3 sleep
-    for attempt in range(1, 4):
-        try:
-            if not torch.cuda.is_initialized():
-                torch.cuda.init()
-            torch.cuda.set_device(0)
-            
-            # Enable high-performance flags for modern GPUs (RTX 5050/4000/3000)
-            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
-                torch.backends.cuda.matmul.allow_tf32 = True
-            if hasattr(torch.backends, "cudnn"):
-                torch.backends.cudnn.allow_tf32 = True
-                torch.backends.cudnn.benchmark = True
-
-            t = torch.zeros((1, 1), device="cuda:0")
-            _ = t + 1.0
-            del t
-            torch.cuda.synchronize(0)
-            _cuda_operational_cached = True
-            return True
-        except Exception as e:
-            logger.warning(f"CUDA initialization attempt {attempt}/3 encountered: {e}. Retrying...")
-            time.sleep(0.3)
-    
-    logger.error("CUDA is present but kernel execution failed after 3 attempts; falling back to CPU.")
-    _cuda_operational_cached = False
-    return False
 
 class VideoInferenceService:
     def __init__(self):
@@ -123,54 +51,22 @@ class VideoInferenceService:
         # Non-blocking async background executor for saving anomaly frames to disk without stalling inference
         self._io_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
-        # Resolve config path — look in app/ml/config/config.yaml first (canonical),
-        # then fall back to app/ml/config.yaml (legacy) and PyInstaller bundle.
-        ml_dir = os.path.dirname(os.path.abspath(__file__))
-        candidates = [
-            os.path.join(ml_dir, "config", "config.yaml"),   # canonical: app/ml/config/
-            os.path.join(ml_dir, "config.yaml"),              # legacy flat layout
-        ]
-        if getattr(sys, "_MEIPASS", None):
-            candidates.insert(0, os.path.join(sys._MEIPASS, "app", "ml", "config", "config.yaml"))
-            candidates.insert(1, os.path.join(sys._MEIPASS, "app", "ml", "config.yaml"))
-        self.config_path = next((c for c in candidates if os.path.exists(c)), candidates[0])
-
-    def _get_or_create_tray_counter(self, config_path: str) -> Any:
-        global _shared_tray_counter
-        if _shared_tray_counter is not None:
-            return _shared_tray_counter
-        from app.core.app_paths import get_writable_traycount_config_path
-        runtime_cfg = get_writable_traycount_config_path(config_path)
-        logger.info("Initializing a fresh TrayCounter instance for video session...")
-        tray_counter = TrayCounter(runtime_cfg)
-        tray_counter.load_model()
-        _shared_tray_counter = tray_counter
-        return tray_counter
-
-    # Backward compatibility
-    def _get_or_create_analyzer(self, *args, **kwargs) -> Any:
-        return self._get_or_create_tray_counter(self.config_path)
-
     def stop_all_sessions(self):
         for sid, session in self.sessions.items():
             if not session["stop_event"].is_set():
                 session["stop_event"].set()
 
-    def create_session(self, expected_ducks: int = 18, original_filename: Optional[str] = None, session_id: Optional[str] = None) -> str:
-        # Fast, best-effort rejection up front so the caller gets an immediate
-        # error instead of a session that will fail later. This is NOT the
-        # real claim on the GPU -- that happens in process_video_task, right
-        # before frames actually start flowing, and is released when that
-        # task ends. A session sitting here queued (created but never
-        # uploaded/started) must not hold the lock indefinitely.
-        if app_state.get_mode() == "TRAINING":
-            raise RuntimeError("Training is in progress -- please wait for it to finish before starting inference")
-        if app_state.get_active_inference_kind() == "camera":
-            raise RuntimeError("Live camera inference is currently active -- please stop it before starting a video upload")
+    def create_session(
+        self,
+        expected_ducks: int = 18,
+        original_filename: Optional[str] = None,
+        session_id: Optional[str] = None,
+        stop_existing: bool = True,
+    ) -> str:
+        # Preemptively stop any currently running video jobs when starting a new run.
+        if stop_existing:
+            self.stop_all_sessions()
 
-        # Preemptively stop any currently running jobs so the GPU lock is freed immediately
-        self.stop_all_sessions()
-        
         session_id = session_id or str(uuid.uuid4())
         self.sessions[session_id] = {
             "status": "queued",
@@ -178,7 +74,6 @@ class VideoInferenceService:
             "ws_subscribers": set(),
             "expected_ducks": expected_ducks,
             "original_filename": original_filename,
-            "analyzer": None,
             "temp_files_to_cleanup": [],
             "stats": {
                 "session_id": session_id,
@@ -314,12 +209,9 @@ class VideoInferenceService:
         if session:
             session["expected_ducks"] = count
             session["stats"]["expected_duck_count"] = count
-            tray_counter = session.get("tray_counter") or session.get("analyzer")
-            if tray_counter:
-                if hasattr(tray_counter, "expected"):
-                    tray_counter.expected = int(count)
-                if hasattr(tray_counter, "_expected_fixed"):
-                    tray_counter._expected_fixed = int(count)
+            ml_session = session.get("ml_session")
+            if ml_session is not None:
+                ml_session.update_expected(count)
 
     def _reset_session_stats(self, session_id: str):
         """Single source of truth for what a 'fresh run' of a session looks
@@ -355,42 +247,6 @@ class VideoInferenceService:
             "detections": [],
         })
 
-    def _resolve_model_path(self, configured_path: str, ml_dir: str) -> str:
-        """Return the absolute path to best.pt, working on ANY machine.
-        Priority (first existing file wins):
-          1. app/ml/model/best.pt      <- canonical production location
-          2. app/ml/models/best.pt     <- legacy location
-          3. Frozen-bundle paths       <- PyInstaller _MEIPASS
-          4. configured_path from config.yaml (relative resolved vs ml_dir,
-             or absolute if it exists on THIS machine)  <- last resort
-        """
-        candidates = [
-            os.path.join(ml_dir, "model", "best.pt"),         # canonical
-            os.path.join(ml_dir, "debug", "best.pt"),         # debug folder weights
-            os.path.join(ml_dir, "models", "best.pt"),        # legacy
-        ]
-        if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
-            candidates.insert(0, os.path.join(sys._MEIPASS, "app", "ml", "model", "best.pt"))
-            candidates.insert(1, os.path.join(sys._MEIPASS, "app", "ml", "models", "best.pt"))
-
-        if configured_path:
-            rel = os.path.join(ml_dir, configured_path)
-            if os.path.exists(rel):
-                candidates.append(rel)
-            if os.path.isabs(configured_path) and os.path.exists(configured_path):
-                candidates.append(configured_path)
-
-        for cand in candidates:
-            if cand and os.path.exists(cand):
-                logger.info(f"[MODEL] Using weights: {cand}")
-                return cand
-
-        checked = "\n  ".join(c for c in candidates if c)
-        raise FileNotFoundError(
-            "Could not find best.pt. Checked:\n  " + checked +
-            f"\n\nPlace your YOLO weights at: {os.path.join(ml_dir, 'model', 'best.pt')}"
-        )
-
     async def process_video_task(self, session_id: str, temp_file_path: str,
                                  original_filename: Optional[str] = None,
                                  run_seq: Optional[int] = None):
@@ -413,24 +269,9 @@ class VideoInferenceService:
         # task reset statistics belonging to its replacement.
         if not self._is_current_run(session_id, run_seq):
             return
-        
-        # Tracks whether THIS task successfully claimed the cross-kind
-        # inference lock, so the finally block releases it exactly once,
-        # and only if it was actually acquired.
-        claimed_inference_lock = False
 
         async with self._gpu_lock:
             if not self._is_current_run(session_id, run_seq):
-                return
-            # Closes the race where an already-queued session could start
-            # running just as a training job claims the GPU. create_session()
-            # blocks NEW sessions, this blocks ones that were queued just before
-            # training set the flag.
-            if app_state.get_mode() == "TRAINING":
-                session["status"] = "error"
-                session["stats"]["status"] = "error"
-                session["stats"]["reasons"] = ["Training is in progress -- try again after it finishes"]
-                await self._cleanup_session(session_id)
                 return
 
             if session["stop_event"].is_set():
@@ -438,19 +279,6 @@ class VideoInferenceService:
                 session["stats"]["status"] = "stopped"
                 await self._cleanup_session(session_id)
                 return
-
-            # Real claim on the GPU, right before we actually start loading a
-            # model / running frames. Rejects if a camera session is active
-            # (or training raced in between the check above and here).
-            if not app_state.try_enter_inference("video"):
-                session["status"] = "error"
-                session["stats"]["status"] = "error"
-                session["stats"]["reasons"] = [
-                    "GPU is currently in use by another inference session (camera or training) -- try again shortly"
-                ]
-                await self._cleanup_session(session_id)
-                return
-            claimed_inference_lock = True
 
             session["status"] = "processing"
             session["stats"]["status"] = "processing"
@@ -469,9 +297,6 @@ class VideoInferenceService:
             try:
                 if TrayCounter is None:
                     raise RuntimeError("traycount package is not installed.")
-
-                # ml_dir = folder that contains this service file (app/ml/)
-                ml_dir = os.path.dirname(os.path.abspath(__file__))
 
                 # Session output directory
                 try:
@@ -511,16 +336,15 @@ class VideoInferenceService:
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
                 video_fps = raw_fps if (raw_fps and 10.0 <= raw_fps <= 120.0) else 30.0
 
-                tray_counter = self._get_or_create_tray_counter(self.config_path)
-                logger.info(f"Resetting TrayCounter for video session {session_id} (fps={video_fps}, expected={session['expected_ducks']})")
-                tray_counter.reset(
-                    fps=video_fps,
+                ml_session = TrayCounterSession(
+                    session_id=session_id,
                     expected_duck_count=session["expected_ducks"],
-                    session=session_id,
+                    fps=video_fps,
                 )
+                logger.info(f"Resetting TrayCounter for video session {session_id} (fps={video_fps}, expected={session['expected_ducks']})")
+                ml_session.reset(fps=video_fps, expected_duck_count=session["expected_ducks"])
 
-                session["tray_counter"] = tray_counter
-                session["analyzer"] = tray_counter  # compatibility
+                session["ml_session"] = ml_session
                 session["stats"]["output_dir"] = session_dir
                 session["stats"]["results_json_path"] = results_json_path
 
@@ -539,27 +363,20 @@ class VideoInferenceService:
                             pass
                 session["stats"]["total_frames"] = max(1, total_frames)
                 
-                # Setup VideoWriter to save annotated output
-                raw_fps = cap.get(cv2.CAP_PROP_FPS)
-                video_fps = raw_fps if (raw_fps and 10.0 <= raw_fps <= 120.0) else 30.0
+                # Setup VideoWriter to save annotated output (reuse resolved video_fps)
                 width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                 height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                
+
                 fourcc = cv2.VideoWriter_fourcc(*'mp4v')
                 out_writer = cv2.VideoWriter(output_path, fourcc, video_fps, (width, height))
                 session["stats"]["output_file"] = output_path
-                
+
                 frame_idx = 0
                 ml_frames_counted = 0
                 ml_total_time_s = 0.0
                 start_time = time.perf_counter()
-                consecutive_failures = 0
                 pending = None
-                max_consecutive_failures = 30
                 per_frame_timeout_s = 20.0
-                thumb_uri_cache: Dict[int, tuple] = {}
-                thumb_entries_by_id: Dict[int, Dict[str, Any]] = {}
-                event_thumb_overrides: Dict[int, tuple] = {}
 
                 # Pipelined video prefetch reader: decodes next frames concurrently while GPU runs process_frame()
                 reader_stop = threading.Event()
@@ -652,23 +469,6 @@ class VideoInferenceService:
                 writer_thread = threading.Thread(target=_io_worker, daemon=True, name=f"vid-io-{session_id[:8]}")
                 writer_thread.start()
 
-                def _infer_and_draw(engine, frame_in, need_draw: bool):
-                    t_ml_start = time.perf_counter()
-                    if torch is not None:
-                        with torch.inference_mode():
-                            res = engine.process_frame(frame_in)
-                    else:
-                        res = engine.process_frame(frame_in)
-                    ml_frame_s = time.perf_counter() - t_ml_start
-                    drawn = None
-                    if need_draw:
-                        try:
-                            drawn = engine.draw(frame_in)
-                        except Exception as draw_err:
-                            logger.warning(f"TrayCounter draw failed on video frame: {draw_err}")
-                            drawn = frame_in
-                    return res, drawn, ml_frame_s
-
                 while not session["stop_event"].is_set() and self._is_current_run(session_id, run_seq):
                     ret, frame = await loop.run_in_executor(self._io_executor, read_queue.get)
                     # A Stop -> Start may replace this task while OpenCV was
@@ -698,13 +498,15 @@ class VideoInferenceService:
                             f"({round(time.perf_counter() - start_time, 1)}s elapsed)"
                         )
 
-                    # Run heavy ML inference (+ optional overlay draw for MP4) in background thread
+                    # Run heavy ML inference (+ optional overlay draw for MP4) in background thread.
+                    # TrayCounter tracking is stateful across frames, so fail cleanly rather than
+                    # skipping broken frames or fabricating counts.
                     annotated_frame = frame
                     try:
                         pending = loop.run_in_executor(
-                            self._ml_executor, _infer_and_draw, tray_counter, frame, out_writer is not None
+                            self._ml_executor, ml_session.infer_frame, frame, frame_idx, out_writer is not None
                         )
-                        result, drawn_out, ml_frame_s = await asyncio.wait_for(
+                        core, drawn_out, ml_frame_s = await asyncio.wait_for(
                             pending,
                             timeout=per_frame_timeout_s,
                         )
@@ -715,195 +517,17 @@ class VideoInferenceService:
                             annotated_frame = drawn_out
                         if not self._is_current_run(session_id, run_seq):
                             break
-                        consecutive_failures = 0
                     except asyncio.TimeoutError as frame_err:
-                        consecutive_failures += 1
-                        logger.warning(
-                            f"Session {session_id}: frame {frame_idx} inference TIMED OUT after "
-                            f"{per_frame_timeout_s}s ({consecutive_failures}/{max_consecutive_failures}) "
-                            "-- treating as a failed frame; processing continues with the next frame."
-                        )
-                        if consecutive_failures >= max_consecutive_failures:
-                            raise RuntimeError(
-                                f"Aborting session: {max_consecutive_failures} consecutive frame failures "
-                                f"(last: timeout after {per_frame_timeout_s}s on frame {frame_idx})"
-                            ) from frame_err
-                        result = {
-                            "status": session["stats"].get("status", "processing"),
-                            "detected_duck_count": session["stats"].get("detected_duck_count", 0),
-                            "expected_duck_count": session["stats"].get("expected_duck_count", 0),
-                            "other_count": session["stats"].get("other_count", 0),
-                            "hand_detected": False,
-                            "missing_ids": [], "added_ids": [], "other_ids": [],
-                            "detections": [], "thumbnails": [],
-                            "annotated_frame": annotated_frame,
-                        }
+                        raise RuntimeError(
+                            f"Frame {frame_idx} inference timed out after {per_frame_timeout_s}s"
+                        ) from frame_err
                     except Exception as frame_err:
-                        consecutive_failures += 1
-                        logger.warning(
-                            f"Session {session_id}: frame {frame_idx} inference failed "
-                            f"({consecutive_failures}/{max_consecutive_failures}) "
-                            f"[{type(frame_err).__name__}]: {frame_err}",
-                            exc_info=True
-                        )
-                        if consecutive_failures >= max_consecutive_failures:
-                            raise RuntimeError(
-                                f"Aborting session: {max_consecutive_failures} consecutive frame failures (last error: {frame_err})"
-                            ) from frame_err
+                        raise RuntimeError(
+                            f"Frame {frame_idx} inference failed [{type(frame_err).__name__}]: {frame_err}"
+                        ) from frame_err
 
-                        result = {
-                            "status": session["stats"].get("status", "processing"),
-                            "detected_duck_count": session["stats"].get("detected_duck_count", 0),
-                            "expected_duck_count": session["stats"].get("expected_duck_count", 0),
-                            "other_count": session["stats"].get("other_count", 0),
-                            "hand_detected": False,
-                            "missing_ids": [], "added_ids": [], "other_ids": [],
-                            "detections": [], "thumbnails": [],
-                            "annotated_frame": annotated_frame,
-                        }
-                    
                     if not self._is_current_run(session_id, run_seq):
                         break
-
-                    status = result.get("status", session["status"])
-                    counts = result.get("counts") or {}
-                    detected_ducks = counts.get("ducks", 0) if counts else session["expected_ducks"]
-                    other_count = counts.get("non_ducks", 0) if counts else 0
-                    missing_ids  = list(result.get("missing_ids", []))
-                    missing_other_ids = list(result.get("missing_other_ids", []))
-                    added_ids    = list(result.get("added_ids", []))
-                    excess_ids   = list(result.get("excess_ids", []))
-                    excess_count = result.get("excess_count", len(excess_ids))
-                    other_ids    = list(result.get("other_ids", []))
-                    reasons      = list(result.get("reasons", []))
-                    mask_anomalies = list(result.get("mask_anomalies", []))
-                    false_mask_ids = [int(i) for m in mask_anomalies if m.get("type") == "false_mask" for i in m.get("ids", [])]
-                    mask_missing_ids = [int(i) for m in mask_anomalies if m.get("type") == "mask_missing" for i in m.get("ids", [])]
-                    hand_detected = bool(result.get("paused") or status == "HAND")
-                    anchor_locked = bool(result.get("state") != "start" and status != "WARMING")
-                    is_anomaly_frame = (status == "ANOMALY")
-
-                    # 1. Collect all toy templates from TrayCounter (TrayCounter caches templates for every visible duck)
-                    all_templates = {}
-                    if hasattr(tray_counter, "templates"):
-                        try:
-                            all_templates = tray_counter.templates() or {}
-                        except Exception:
-                            all_templates = {}
-
-                    raw_thumbs = {}
-                    if isinstance(all_templates, dict):
-                        for tid, tdata in all_templates.items():
-                            if isinstance(tdata, dict) and tdata.get("b64"):
-                                raw_thumbs[int(tid)] = tdata["b64"]
-                            elif isinstance(tdata, str):
-                                raw_thumbs[int(tid)] = tdata
-
-                    frame_thumbs = result.get("thumbnails", {})
-                    if isinstance(frame_thumbs, dict):
-                        for tid, b64_val in frame_thumbs.items():
-                            if b64_val:
-                                raw_thumbs[int(tid)] = b64_val
-
-                    # Include any image crops provided directly in mask_anomalies
-                    for m in mask_anomalies:
-                        m_img = m.get("image")
-                        if m_img:
-                            for fid in m.get("ids", []):
-                                if int(fid) not in raw_thumbs:
-                                    raw_thumbs[int(fid)] = m_img
-
-                    # Mirror live crops from ID-change events into raw_thumbs so gallery cards always match Events
-                    raw_id_events = result.get("id_events")
-                    apply_id_event_thumbnails(raw_thumbs, raw_id_events, event_thumb_overrides)
-
-                    # Extract and accumulate traycount 1.3.1+/1.4.0 ID events (new, back, missing, swapped, rematched, sudden_jump)
-                    id_events = session["stats"].setdefault("id_events", [])
-                    accumulate_id_events(
-                        id_events,
-                        raw_id_events,
-                        int(result.get("frame_index", frame_idx)),
-                        raw_thumbs,
-                    )
-
-                    # 2. Map toys to detections with computed bounding boxes for frontend
-                    detections = []
-                    toys = result.get("toys", [])
-                    for t in toys:
-                        outline = t.get("outline", [])
-                        all_pts = [pt for poly in outline for pt in poly] if outline else []
-                        if all_pts:
-                            xs = [p[0] for p in all_pts]
-                            ys = [p[1] for p in all_pts]
-                            bbox = [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]
-                        else:
-                            c = t.get("center", [0, 0])
-                            bbox = [c[0] - 20, c[1] - 20, c[0] + 20, c[1] + 20]
-                        
-                        toy_id = t.get("id")
-                        is_duck = (t.get("kind") == "duck")
-                        is_excess = toy_id in excess_ids
-                        is_false_mask = toy_id in false_mask_ids
-                        is_mask_missing = toy_id in mask_missing_ids
-                        is_toy_anomaly = is_excess or (not is_duck) or (toy_id in other_ids) or is_false_mask or is_mask_missing
-
-                        thumb_uri = resolve_cached_thumb_uri(toy_id, raw_thumbs.get(toy_id), thumb_uri_cache)
-
-                        detections.append({
-                            "id": toy_id,
-                            "species": "Duck" if is_duck else "Unknown",
-                            "class_name": t.get("kind"),
-                            "confidence": t.get("confidence", 0.9),
-                            "bbox": bbox,
-                            "outline": outline,
-                            "isAnomaly": is_toy_anomaly,
-                            "excess": is_excess,
-                            "false_mask": is_false_mask,
-                            "mask_anomaly": "false_mask" if is_false_mask else ("mask_missing" if is_mask_missing else None),
-                            "provisional": not anchor_locked,
-                            "thumbnail": thumb_uri,
-                        })
-
-                    # Inject mask anomalies (e.g. mask_missing where the toy has no mask and was omitted from toys)
-                    for m in mask_anomalies:
-                        m_box = m.get("box")
-                        if not m_box or len(m_box) != 4:
-                            continue
-                        m_type = m.get("type")
-                        for fid in m.get("ids", []):
-                            fid_int = int(fid)
-                            if not any(d.get("id") == fid_int for d in detections):
-                                thumb_uri = resolve_cached_thumb_uri(fid_int, raw_thumbs.get(fid_int), thumb_uri_cache)
-                                detections.append({
-                                    "id": fid_int,
-                                    "species": "Duck",
-                                    "class_name": "duck",
-                                    "confidence": 0.0,
-                                    "bbox": m_box,
-                                    "outline": [],
-                                    "isAnomaly": True,
-                                    "excess": False,
-                                    "false_mask": m_type == "false_mask",
-                                    "mask_anomaly": m_type,
-                                    "provisional": not anchor_locked,
-                                    "thumbnail": thumb_uri,
-                                })
-
-                    # 3. Accumulate and refresh thumbnails (updates when traycount 1.4.3 re-templates moved/returned IDs)
-                    sync_thumbnail_gallery(
-                        thumbnails_list=session["stats"]["thumbnails"],
-                        entries_by_id=thumb_entries_by_id,
-                        raw_thumbs=raw_thumbs,
-                        thumb_cache=thumb_uri_cache,
-                        frame_idx=frame_idx,
-                        missing_ids=missing_ids,
-                        missing_other_ids=missing_other_ids,
-                        false_mask_ids=false_mask_ids,
-                        mask_missing_ids=mask_missing_ids,
-                        excess_ids=excess_ids,
-                        added_ids=added_ids,
-                        other_ids=other_ids,
-                    )
 
                     elapsed = time.perf_counter() - start_time
                     fps = frame_idx / elapsed if elapsed > 0 else 0
@@ -914,53 +538,22 @@ class VideoInferenceService:
                     else:
                         progress = 0.0
 
-                    # Update stats — forward whl output keys directly without rounding
-                    raw_latency = result.get("latency_ms")
-                    if isinstance(raw_latency, dict):
-                        latency_val = raw_latency.get("total", 0)
-                    elif isinstance(raw_latency, (int, float)):
-                        latency_val = raw_latency
-                    else:
-                        latency_val = 0
                     ml_fps = round(ml_frames_counted / ml_total_time_s, 1) if ml_total_time_s > 0 else 0.0
 
+                    thumbs_copy = [dict(t) for t in ml_session.thumbnails]
                     stats_snapshot = {
-                        "status":                 status,
-                        "frames_processed":       frame_idx,
-                        "frame":                  result.get("frame_index", frame_idx),
-                        "progress":               round(progress, 1),
-                        "fps":                    round(fps, 1),
-                        "ml_fps":                 ml_fps,
-                        "overall_fps":            round(fps, 1),
-                        "latency_ms":             latency_val,
-                        "latency_breakdown":      raw_latency,
-                        "detected_duck_count":    detected_ducks,
-                        "expected_duck_count":    session.get("expected_ducks") or session.get("expected_duck_count", 18),
-                        "other_count":            other_count,
-                        "detected_other_toy_count": other_count,   # alias for older frontend code
-                        "anchor_locked":          anchor_locked,
-                        "hand_detected":          hand_detected,
-                        "missing_ids":            missing_ids,
-                        "missing_other_ids":      missing_other_ids,
-                        "missing_count":          len(missing_ids),
-                        "added_ids":              added_ids,
-                        "added_count":            len(added_ids),
-                        "excess_ids":             excess_ids,
-                        "excess_count":           excess_count,
-                        "other_ids":              other_ids,
-                        "mask_anomalies":         mask_anomalies,
-                        "id_events":              list(id_events),
-                        "reasons":                reasons,
-                        "detections":             detections,
-                        "is_anomaly_frame":       is_anomaly_frame,
-                        "video_width":            width,
-                        "video_height":           height,
+                        **core,
+                        "frames_processed": frame_idx,
+                        "progress":         round(progress, 1),
+                        "fps":              round(fps, 1),
+                        "ml_fps":           ml_fps,
+                        "overall_fps":      round(fps, 1),
+                        "thumbnails":       thumbs_copy,
+                        "video_width":      width,
+                        "video_height":     height,
                     }
                     session["stats"].update(stats_snapshot)
-                    ws_snapshot = {
-                        **stats_snapshot,
-                        "thumbnails": [dict(t) for t in session["stats"]["thumbnails"]],
-                    }
+                    ws_snapshot = dict(stats_snapshot)
 
                     # Enqueue frame + matching stats snapshot together so WS emits 0-lag frame-locked telemetry
                     try:
@@ -1067,9 +660,9 @@ class VideoInferenceService:
                 # Cleanup is only performed when the session is explicitly cleared.
 
                 # Release per-session engine references while keeping model weights in GPU for next session
-                session["tray_counter"] = None
-                session["analyzer"] = None
+                session["ml_session"] = None
 
+                # Always clean up queues even if pending deadlocked.
                 try:
                     if pending:
                         # Give the previous frame a hard limit to finish before declaring the thread deadlocked
@@ -1079,17 +672,10 @@ class VideoInferenceService:
                     raise RuntimeError("ML thread deadlocked. Session aborted to prevent application freeze.")
                 except Exception:
                     pass
-
-                # Release the cross-kind GPU claim exactly once, only if this
-                # task actually acquired it.
-                if claimed_inference_lock:
-                    app_state.exit_inference("video")
-
-                # Never close the replacement stream or schedule expiry for a
-                # newer run of this same session.
-                if self._is_current_run(session_id, run_seq):
-                    await self._cleanup_session(session_id)
-                logger.info(f"Finished inference for session {session_id} with status {session['status']}")
+                finally:
+                    if self._is_current_run(session_id, run_seq):
+                        await self._cleanup_session(session_id)
+                    logger.info(f"Finished inference for session {session_id} with status {session['status']}")
 
         # ── End of async with self._gpu_lock ──
         # Offload archiving to background I/O executor OUTSIDE of _gpu_lock,

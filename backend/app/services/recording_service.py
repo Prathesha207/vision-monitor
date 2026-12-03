@@ -146,7 +146,6 @@ class RecordingSession:
         self._last_backlog_log: float = 0.0
         self._last_frame_payload: Any = None
         self._last_pts_ms: int = -1
-        self._last_encoded_pts: int = -1
         self._last_mux_dts: int = -1
         self._capture_packets_pending: int = 0
         self.container: Any = None
@@ -298,7 +297,7 @@ class RecordingSession:
         try:
             while self.is_running or not self.frame_queue.empty():
                 try:
-                    payload, pts_ms = self.frame_queue.get(timeout=0.5)
+                    payload, _ = self.frame_queue.get(timeout=0.5)
                 except queue.Empty:
                     continue
 
@@ -494,12 +493,6 @@ def start_recording(
 
     active_recordings[session_id] = session
     return session.video_path
-
-
-def write_frame(session_id: str, frame) -> None:
-    session = active_recordings.get(session_id)
-    if session:
-        session.add_frame(frame)
 
 
 def stop_recording(session_id: str) -> dict:

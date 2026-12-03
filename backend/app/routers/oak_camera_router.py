@@ -1,7 +1,7 @@
 import asyncio
+import base64
 import logging
 import time
-from typing import Optional
 
 import cv2
 import numpy as np
@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect,
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from typing import Optional
 
 from app.dependencies import get_db
 from app.models.camera_model import Camera
@@ -20,6 +21,42 @@ from app.services.realtime_log_service import realtime_log_service
 logger = logging.getLogger("oak-camera")
 
 router = APIRouter()
+
+
+def _parse_dai_device_info(device) -> tuple[str, str, str, str, bool, str]:
+    """Extract (mxid, name, desc_name, state, is_usb, ip_or_id) from a DepthAI device descriptor."""
+    mxid = str(getattr(device, "mxid", "") or "")
+    name = str(getattr(device, "name", "") or "")
+    protocol = str(getattr(device, "protocol", "") or "")
+    state = str(getattr(device, "state", "") or "")
+    desc_name = ""
+    try:
+        desc = device.getXLinkDeviceDesc()
+        desc_name = str(getattr(desc, "name", "") or "")
+    except Exception:
+        pass
+    is_usb = "usb" in protocol.lower() or "usb" in name.lower() or "usb" in state.lower()
+    ip_or_id = desc_name or name or mxid
+    return mxid, name, desc_name, state, is_usb, ip_or_id
+
+
+async def _auto_start_camera_from_db(context_tag: str) -> None:
+    """Start the OAK camera from the saved DB configuration if not already running."""
+    try:
+        from app.core.database import SessionLocal
+        db = SessionLocal()
+        cam = None
+        try:
+            cam = camera_service.get_camera_config(db)
+        except Exception:
+            pass
+        finally:
+            db.close()
+        if cam or context_tag == "INFERENCE":
+            logger.info(f"[{context_tag}] Auto-starting camera from DB config")
+            await oak_camera_service.start(cam)
+    except Exception as e:
+        logger.warning(f"[{context_tag}] Auto-start camera failed: {e}")
 
 
 
@@ -45,17 +82,9 @@ async def start_camera(payload: Optional[StartCameraPayload] = None, db: Session
         try:
             target_id = payload.ip_address if payload and payload.ip_address else ""
             device_info = oak_camera_service._resolve_device_info(target_id)
-            mxid = str(getattr(device_info, "mxid", "") or "")
-            name = str(getattr(device_info, "name", "") or "")
-            desc_name = ""
-            try:
-                desc = device_info.getXLinkDeviceDesc()
-                desc_name = str(getattr(desc, "name", "") or "")
-            except Exception:
-                pass
-            resolved_ip = desc_name or name or mxid or "usb"
-            protocol = str(getattr(device_info, "protocol", "")).lower()
-            is_usb = "usb" in protocol or "usb" in resolved_ip.lower()
+            mxid, _, _, _, is_usb, ip_or_id = _parse_dai_device_info(device_info)
+            resolved_ip = ip_or_id or "usb"
+            is_usb = is_usb or "usb" in resolved_ip.lower()
             cam_name = f"OAK-D USB ({mxid[:8]})" if is_usb and mxid else (f"OAK IP Camera ({resolved_ip})" if not is_usb else "OAK Camera")
 
             existing = db.query(Camera).filter(Camera.ip_address == resolved_ip).first()
@@ -129,29 +158,16 @@ async def stop_stream():
 
 # ==================== MJPEG Stream ====================
 
-@router.get("/inference/stream/{session_id}")
 @router.get("/inference/stream/live")
 @router.get("/stream/live")
 @router.get("/stream")
-async def stream(request: Request, session_id: Optional[str] = None):
+async def stream(request: Request):
     """MJPEG HTTP stream — connect to this after stream/start or on canvas load.
     Subscribes a client frame queue, yields frames until client disconnects,
     then unsubscribes cleanly without interrupting other clients.
     """
     if not oak_camera_service._is_running:
-        # Auto-start camera from database if configured
-        try:
-            from app.core.database import SessionLocal
-            db = SessionLocal()
-            try:
-                cam = camera_service.get_camera_config(db)
-                if cam:
-                    logger.info(f"[STREAM] Auto-starting camera ID {cam.id} ({cam.ip_address}) for stream")
-                    await oak_camera_service.start(cam)
-            finally:
-                db.close()
-        except Exception as e:
-            logger.warning(f"[STREAM] Auto-start camera failed: {e}")
+        await _auto_start_camera_from_db("STREAM")
 
     if not oak_camera_service._is_running:
         return Response(
@@ -313,18 +329,7 @@ async def get_available_devices():
     try:
         raw_devices = await loop.run_in_executor(None, dai.Device.getAllAvailableDevices)
         for d in raw_devices:
-            mxid = str(getattr(d, "mxid", "") or "")
-            name = str(getattr(d, "name", "") or "")
-            protocol = str(getattr(d, "protocol", "") or "")
-            state = str(getattr(d, "state", "") or "")
-            desc_name = ""
-            try:
-                desc = d.getXLinkDeviceDesc()
-                desc_name = str(getattr(desc, "name", "") or "")
-            except Exception:
-                pass
-            is_usb = "usb" in protocol.lower() or "usb" in name.lower() or "usb" in state.lower()
-            ip_val = desc_name or name or mxid
+            mxid, name, desc_name, state, is_usb, ip_val = _parse_dai_device_info(d)
             if not is_usb and ip_val:
                 device_name = f"OAK PoE Camera ({ip_val})"
             elif is_usb and mxid:
@@ -512,23 +517,15 @@ class InferenceStartBody(BaseModel):
 @router.post("/inference/start/{session_id}")
 async def start_inference(session_id: str, body: InferenceStartBody = InferenceStartBody()):
     try:
+        # Stop any active video inference session so shared TrayCounter state is not interleaved
+        from app.ml.video_inference_service import video_inference_service
+        for vid_sid, vid_sess in list(video_inference_service.sessions.items()):
+            if vid_sess.get("is_task_active"):
+                await video_inference_service.stop_session(vid_sid, timeout=2.5)
+
         # If camera device is not running and offline is False, auto-start camera from DB or default USB
         if not body.offline and not oak_camera_service._is_running:
-            try:
-                from app.core.database import SessionLocal
-                from app.services import camera_service
-                db = SessionLocal()
-                cam = None
-                try:
-                    cam = camera_service.get_camera_config(db)
-                except Exception:
-                    pass
-                finally:
-                    db.close()
-                logger.info(f"[INFERENCE] Auto-starting camera before inference (config={cam})")
-                await oak_camera_service.start(cam)
-            except Exception as e:
-                logger.warning(f"[INFERENCE] Auto-start camera for inference failed: {e}")
+            await _auto_start_camera_from_db("INFERENCE")
 
         loop = asyncio.get_running_loop()
         # Resolve legacy videoId field as videoPath so old frontend builds still work
@@ -635,8 +632,6 @@ async def inference_ws(websocket: WebSocket, session_id: str):
 
             ws_result = dict(result)
             if "_raw_frame" in ws_result:
-                import cv2
-                import base64
                 frame = ws_result.pop("_raw_frame")
                 loop = asyncio.get_running_loop()
 

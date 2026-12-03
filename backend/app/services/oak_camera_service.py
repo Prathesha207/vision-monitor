@@ -1015,10 +1015,6 @@ class OakCameraService:
             except asyncio.QueueFull:
                 pass
 
-    async def _async_stream_push(self, jpeg: bytes) -> None:
-        """Async fallback for pushing into client queues."""
-        self._push_sync(jpeg)
-
     def subscribe_stream(self) -> asyncio.Queue:
         try:
             self._server_loop = asyncio.get_running_loop()
@@ -1053,12 +1049,6 @@ class OakCameraService:
         else:
             self._stream_queue = None
         logger.info(f"[STREAM] Client unsubscribed — remaining subscribers: {len(self._stream_subscribers)}")
-
-    def _open_stream_queue(self) -> asyncio.Queue:
-        return self.subscribe_stream()
-
-    def _close_stream_queue(self, q: asyncio.Queue | None = None) -> None:
-        self.unsubscribe_stream(q)
 
     async def get_stream_frame(self, timeout: float = 1.0) -> bytes | None:
         if self._latest_jpeg is not None:
@@ -1495,8 +1485,8 @@ class OakCameraService:
                             _got_eof = True
                             break
                         elif item is _VIDEO_BOUNDARY:
-                            from app.ml.camera_inference_service import reset_session_for_next_video
-                            reset_session_for_next_video(session_id)
+                            from app.ml.camera_inference_service import clear_session
+                            clear_session(session_id)
                             logger.info("[INFERENCE] Video boundary — session reset, cycle counter carried forward")
                             _got_boundary = True
                             break
@@ -1532,23 +1522,13 @@ class OakCameraService:
                     last_seen_seq = self._latest_bgr_seq
                     frame = self._latest_bgr
 
-                # ── Online frame normalization ────────────────────────────────
-                if not self._inference_offline:
-                    _fmt = "FFV1"
-                    if _fmt == "MJPEG":
-                        _ok, _buf = cv2.imencode(
-                            ".jpg", frame,
-                            [cv2.IMWRITE_JPEG_QUALITY, 95],
-                        )
-                        if _ok:
-                            frame = cv2.imdecode(_buf, cv2.IMREAD_COLOR)
-
                 # ── Run inference + measure latency ───────────────────────────
                 t_start = time.perf_counter()
                 infer_res = run_inference(
                     frame.copy(),
                     session_id,
                     video_name=self._current_video_name,
+                    fps=float(self._configured_fps or 30.0),
                 )
                 latency_ms = (time.perf_counter() - t_start) * 1000
 
@@ -1556,10 +1536,7 @@ class OakCameraService:
                     logger.warning("❌ [INFERENCE] run_inference returned None")
                     continue
 
-                if isinstance(infer_res, tuple):
-                    result, annotated_frame = infer_res
-                else:
-                    result, annotated_frame = infer_res, frame
+                result = infer_res[0] if isinstance(infer_res, tuple) else infer_res
 
                 if not isinstance(result, dict):
                     logger.warning("❌ [INFERENCE] run_inference result is not a dict")
@@ -1814,19 +1791,6 @@ class OakCameraService:
         logger.info(f"[OFFLINE] Thread started — {len(video_paths)} video(s), first: {video_paths[0]}")
         return True
 
-    # def _stop_offline_thread(self) -> None:
-    #     if not (self._offline_thread and self._offline_thread.is_alive()):
-    #         return
-
-    #     logger.info("[OFFLINE] Stopping thread...")
-    #     self._offline_stop.set()
-    #     self._offline_thread.join(timeout=5.0)
-    #     if self._offline_thread.is_alive():
-    #         logger.warning("[OFFLINE] Thread did not stop in time")
-    #     self._offline_thread = None
-    #     self._latest_bgr = None
-    #     logger.info("[OFFLINE] Thread stopped")
-    
     def _stop_offline_thread(self) -> None:
         if self._offline_thread is None:
             return
@@ -1980,27 +1944,10 @@ class OakCameraService:
         if self._offline_thread and self._offline_thread.is_alive():
             self._stop_offline_thread()
 
-        # BUGFIX: this used to join(timeout=2.0), log a warning if the thread
-        # was still alive, and then fall through anyway to unconditionally
-        # call clear_session() -> app_state.exit_inference("camera") and null
-        # out self._inference_thread. That releases the cross-kind GPU claim
-        # (and defeats start_inference()'s "already_running" guard) while the
-        # worker thread can still be mid-call inside analyzer.process_frame()
-        # on the GPU. The very next /video/start can then pass
-        # try_enter_inference("video") and load a second DuckAnalyzer onto
-        # the same GPU while the camera thread is still using it -- two
-        # threads hitting the same CUDA context concurrently, which is
-        # exactly the kind of thing that can wedge the whole process badly
-        # enough to look like "backend OFFLINE". This is the backend half of
-        # the race useInferenceLoop.ts's "GPU-contention fix" comment was
-        # working around from the frontend side.
-        #
-        # Fix: only release the claim / clear the session once the thread is
-        # actually confirmed dead. If it's still alive after the timeout, we
-        # leave self._inference_thread pointing at it (so start_inference()'s
-        # existing "already_running" guard keeps correctly refusing a new
-        # start) and hand off to a background watcher that does an unbounded
-        # join and releases the claim only when the thread genuinely exits.
+        # Only release/clear the camera session once the worker thread is confirmed dead,
+        # leaving self._inference_thread set until then so start_inference() won't launch
+        # a second worker on top of a still-running one. If it doesn't exit within 2s,
+        # hand off to a background watcher to join and call clear_session() once done.
         thread_confirmed_dead = True
         if self._inference_thread and self._inference_thread.is_alive():
             self._inference_thread.join(timeout=2.0)
@@ -2080,9 +2027,6 @@ class OakCameraService:
             return None
 
     # ==================== Recording ====================
-
-    def _resolve_recording_path(self) -> str | None:
-        return None
 
     def _resolve_recording_format(self, override: str | None = None) -> str:
         if override and override.strip():
@@ -2326,7 +2270,7 @@ class OakCameraService:
                 elif self._inference_session_id:
                     await asyncio.to_thread(self.stop_recording, self._inference_session_id)
                     
-                self._close_stream_queue()
+                self.unsubscribe_stream()
                 self._latest_jpeg = None
                 await asyncio.to_thread(self._stop_capture_threads)
                 await asyncio.to_thread(self._cleanup_pipeline)

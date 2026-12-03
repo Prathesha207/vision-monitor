@@ -2,12 +2,12 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
-from fastapi.exceptions import ResponseValidationError, RequestValidationError
+from fastapi.exceptions import ResponseValidationError
 import os
 import sys
 import uuid
-import subprocess
 from pathlib import Path
+from typing import Optional
 
 # --- PyInstaller PyTorch CUDA DLL Fix & Writable Runtime Dirs ---
 if getattr(sys, 'frozen', False):
@@ -132,28 +132,18 @@ from contextlib import asynccontextmanager
 # Set to True once the ML model + GPU are fully warmed up at startup.
 # /health returns "starting" until this is True.
 _backend_ready = False
+_backend_error: Optional[str] = None
+
 
 def _preload_model_background():
     """Runs in a daemon thread at startup: loads TrayCounter (and warms up the
     GPU if CUDA is available) so inference is instant when the user clicks Start.
-    Sets _backend_ready=True when done so /health flips to 'ready'."""
-    global _backend_ready
+    Sets _backend_ready=True only when preload succeeds."""
+    global _backend_ready, _backend_error
     try:
-        from app.utils.resource_path import resource_path
-        from app.core.app_paths import get_writable_traycount_config_path
+        from app.ml.ml_result_utils import TrayCounter, get_shared_tray_counter, resolve_config_path
 
-        # Resolve config path (works both frozen PyInstaller and dev mode)
-        cfg_path = resource_path("app/ml/config/config.yaml")
-        if not os.path.exists(cfg_path):
-            cfg_path = os.path.join(os.path.dirname(__file__), "ml", "config", "config.yaml")
-        if os.path.exists(cfg_path):
-            cfg_path = get_writable_traycount_config_path(cfg_path)
-
-        try:
-            from traycount import TrayCounter
-        except ImportError:
-            TrayCounter = None
-
+        cfg_path = resolve_config_path()
         if TrayCounter is not None and os.path.exists(cfg_path):
             logger.info("[STARTUP] Preloading TrayCounter ML model into memory (GPU if available)...")
             try:
@@ -169,33 +159,20 @@ def _preload_model_background():
                             torch.set_float32_matmul_precision("high")
                 except Exception:
                     pass
-                tray_counter_engine = TrayCounter(cfg_path)
-                tray_counter_engine.load_model()
+                get_shared_tray_counter(cfg_path)
                 logger.info("[STARTUP] TrayCounter ML model warm-up complete — GPU models loaded.")
-
-                # Inject into video_inference_service so offline video processing reuses it
-                try:
-                    from app.ml.video_inference_service import _set_shared_tray_counter
-                    _set_shared_tray_counter(tray_counter_engine)
-                except Exception as e:
-                    logger.warning(f"[STARTUP] Could not register shared tray counter in video service: {e}")
-
-                # Inject into camera_inference_service so live camera sessions reuse it
-                try:
-                    from app.ml.camera_inference_service import _set_camera_tray_counter
-                    _set_camera_tray_counter(tray_counter_engine)
-                except Exception as e:
-                    logger.warning(f"[STARTUP] Could not register shared tray counter in camera service: {e}")
-
             except Exception as load_err:
+                _backend_error = f"Model initialization failed: {load_err}"
                 logger.error(f"[STARTUP] TrayCounter model initialization failed: {load_err}", exc_info=True)
+                return
         else:
             logger.info("[STARTUP] TrayCounter not available or config missing — skipping preload.")
-    except Exception as e:
-        logger.error(f"[STARTUP] Model preload failed: {e}", exc_info=True)
-    finally:
+
         _backend_ready = True
         logger.info("[STARTUP] Backend ready.")
+    except Exception as e:
+        _backend_error = str(e)
+        logger.error(f"[STARTUP] Model preload failed: {e}", exc_info=True)
 
 
 @asynccontextmanager
@@ -281,7 +258,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 import json
 from starlette.responses import Response, StreamingResponse
-from app.core.logger import setup_logger, current_request_id
+from app.core.logger import current_request_id
 
 # Paths whose responses must NOT be buffered/read (streaming / binary / websocket-adjacent)
 STREAMING_PATH_PREFIXES = (
@@ -335,12 +312,6 @@ async def api_logging_middleware(request: Request, call_next):
                 logger.warning(f"[API WARN] {method} {path} -> {response.status_code} ({duration_ms}ms)")
             else:
                 logger.info(f"[API] {method} {path} -> {response.status_code} ({duration_ms}ms)")
-            response.headers["X-Request-ID"] = req_id
-            return response
-
-        # Expected startup readiness polling: /health returns 503 while ML model is loading.
-        # Don't flood error.log with false-positive 503 errors during normal startup.
-        if path == "/health" and response.status_code == 503 and not _backend_ready:
             response.headers["X-Request-ID"] = req_id
             return response
 
@@ -438,8 +409,17 @@ def health_check():
 @app.get("/health")
 async def get_health():
     """Health check endpoint for frontend readiness polling.
-    Returns 'starting' while the ML model is loading, 'ready' once it is done.
-    Both web frontend and Electron's waitForBackend() poll this until it sees 'ready'."""
+    Returns 'starting' while loading, 'error' on preload failure, and 'ready' once operational."""
+    if _backend_error is not None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "stage": "failed",
+                "message": _backend_error,
+                "data": None,
+            },
+        )
     if not _backend_ready:
         return JSONResponse(
             status_code=200,
@@ -447,14 +427,13 @@ async def get_health():
                 "status": "starting",
                 "stage": "loading_models",
                 "message": "AI model loading into GPU memory...",
-                "data": None
-            }
+                "data": None,
+            },
         )
     return {"status": "ready", "message": "Backend is healthy", "data": None}
 
 
 @app.post("/api/system/shutdown")
-@app.post("/shutdown")
 def shutdown_system():
     """Endpoint for graceful desktop exit requested by Electron."""
     import threading

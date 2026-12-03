@@ -75,13 +75,6 @@ def _draw_rounded_rect(
     cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, img)
 
 
-def _draw_hourglass(img: np.ndarray, cx: int, cy: int, r: int, color: tuple) -> None:
-    pts_top = np.array([[cx - r, cy - r], [cx + r, cy - r], [cx, cy]], np.int32)
-    pts_bot = np.array([[cx - r, cy + r], [cx + r, cy + r], [cx, cy]], np.int32)
-    cv2.fillPoly(img, [pts_top], color)
-    cv2.fillPoly(img, [pts_bot], color)
-
-
 # ---------------------------------------------------------------------------
 # Public draw_overlay
 # ---------------------------------------------------------------------------

@@ -1,0 +1,6 @@
+2026-12-03 23:09:30,251 | INFO | camera-inference | Resetting TrayCounter for camera session cam_test (fps=15.0, expected=12)
+2026-12-03 23:09:30,253 | INFO | camera-inference | Cleared camera session cam_test
+2026-12-03 23:27:00,992 | INFO | camera-inference | Resetting TrayCounter for camera session cam1 (fps=15.0, expected=18)
+2026-12-03 23:27:00,994 | INFO | camera-inference | Replaced previous camera session cam1 with cam2
+2026-12-03 23:27:00,994 | INFO | camera-inference | Resetting TrayCounter for camera session cam2 (fps=25.0, expected=18)
+2026-12-03 23:27:00,994 | INFO | camera-inference | Cleared camera session cam2
