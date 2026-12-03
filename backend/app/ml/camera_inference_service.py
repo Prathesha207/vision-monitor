@@ -34,7 +34,12 @@ except ImportError:
     TrayCounter = None
 
 from app.ml import app_state  # shared GPU mutual-exclusion flag (video vs camera vs training)
-from app.ml.ml_result_utils import accumulate_id_events
+from app.ml.ml_result_utils import (
+    accumulate_id_events,
+    apply_id_event_thumbnails,
+    resolve_cached_thumb_uri,
+    sync_thumbnail_gallery,
+)
 try:
     import torch
 except ImportError:
@@ -180,6 +185,9 @@ def _get_or_create_session(session_id: str, expected_duck_count: int,
             "inference_claimed": True,
             "inference_lock": threading.Lock(),
             "thumbnails": [],
+            "_thumb_entries_by_id": {},
+            "_thumb_uri_cache": {},
+            "_event_thumb_overrides": {},
             "id_events": [],
         }
         _sessions[session_id] = session
@@ -258,6 +266,7 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
     detected_ducks = counts.get("ducks", 0) if counts else session["expected_duck_count"]
     detected_others = counts.get("non_ducks", 0) if counts else 0
     missing_ids   = list(result.get("missing_ids", []))
+    missing_other_ids = list(result.get("missing_other_ids", []))
     added_ids     = list(result.get("added_ids", []))
     excess_ids    = list(result.get("excess_ids", []))
     excess_count  = result.get("excess_count", len(excess_ids))
@@ -300,11 +309,15 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
                 if int(fid) not in raw_thumbs:
                     raw_thumbs[int(fid)] = m_img
 
+    # Mirror live crops from ID-change events into raw_thumbs so gallery cards always match Events
+    raw_id_events = result.get("id_events")
+    apply_id_event_thumbnails(raw_thumbs, raw_id_events, session.setdefault("_event_thumb_overrides", {}))
+
     # Extract and accumulate traycount 1.3.1+/1.4.0 ID events (new, back, missing, swapped, rematched, sudden_jump)
     id_events = session.setdefault("id_events", [])
     accumulate_id_events(
         id_events,
-        result.get("id_events"),
+        raw_id_events,
         int(result.get("frame_index", session["frames_processed"])),
         raw_thumbs,
     )
@@ -330,10 +343,8 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
         is_mask_missing = toy_id in mask_missing_ids
         is_toy_anomaly = is_excess or (not is_duck) or (toy_id in other_ids) or is_false_mask or is_mask_missing
 
-        thumb_uri = None
-        if toy_id in raw_thumbs:
-            raw_b = raw_thumbs[toy_id]
-            thumb_uri = raw_b if str(raw_b).startswith("data:image") else f"data:image/jpeg;base64,{raw_b}"
+        thumb_cache = session.setdefault("_thumb_uri_cache", {})
+        thumb_uri = resolve_cached_thumb_uri(toy_id, raw_thumbs.get(toy_id), thumb_cache)
 
         detections.append({
             "id": toy_id,
@@ -359,10 +370,7 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
         for fid in m.get("ids", []):
             fid_int = int(fid)
             if not any(d.get("id") == fid_int for d in detections):
-                thumb_uri = None
-                if fid_int in raw_thumbs:
-                    raw_b = raw_thumbs[fid_int]
-                    thumb_uri = raw_b if str(raw_b).startswith("data:image") else f"data:image/jpeg;base64,{raw_b}"
+                thumb_uri = resolve_cached_thumb_uri(fid_int, raw_thumbs.get(fid_int), session.setdefault("_thumb_uri_cache", {}))
                 detections.append({
                     "id": fid_int,
                     "species": "Duck",
@@ -378,39 +386,21 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
                     "thumbnail": thumb_uri,
                 })
 
-    # 3. Update session thumbnails with all available crops
-    for toy_id, b64_str in raw_thumbs.items():
-        if not b64_str:
-            continue
-        b64_uri = b64_str if str(b64_str).startswith("data:image") else f"data:image/jpeg;base64,{b64_str}"
-        if toy_id in missing_ids:
-            evt = "missing"
-        elif toy_id in false_mask_ids:
-            evt = "false_mask"
-        elif toy_id in mask_missing_ids:
-            evt = "mask_missing"
-        elif toy_id in excess_ids:
-            evt = "excess"
-        elif toy_id in added_ids:
-            evt = "added"
-        elif toy_id in other_ids:
-            evt = "other_present"
-        else:
-            evt = "confirmed"
-
-        thumb_entry = {
-            "id": toy_id,
-            "event": evt,
-            "thumbnail": b64_uri,
-            "frame": session["frames_processed"],
-        }
-        existing_idx = next((i for i, t in enumerate(session["thumbnails"]) if t.get("id") == toy_id), None)
-        if existing_idx is not None:
-            session["thumbnails"][existing_idx]["event"] = evt
-            if b64_uri:
-                session["thumbnails"][existing_idx]["thumbnail"] = b64_uri
-        else:
-            session["thumbnails"].append(thumb_entry)
+    # 3. Update session thumbnails and refresh if traycount 1.4.3 re-templated any moved/returned IDs
+    sync_thumbnail_gallery(
+        thumbnails_list=session["thumbnails"],
+        entries_by_id=session.setdefault("_thumb_entries_by_id", {}),
+        raw_thumbs=raw_thumbs,
+        thumb_cache=session.setdefault("_thumb_uri_cache", {}),
+        frame_idx=session["frames_processed"],
+        missing_ids=missing_ids,
+        missing_other_ids=missing_other_ids,
+        false_mask_ids=false_mask_ids,
+        mask_missing_ids=mask_missing_ids,
+        excess_ids=excess_ids,
+        added_ids=added_ids,
+        other_ids=other_ids,
+    )
 
     stats = {
         "session_id":              session_id,
@@ -428,6 +418,7 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
         "anchor_locked":           anchor_locked,
         "hand_detected":           hand_detected,
         "missing_ids":             missing_ids,
+        "missing_other_ids":       missing_other_ids,
         "missing_count":           len(missing_ids),
         "added_ids":               added_ids,
         "added_count":             len(added_ids),
@@ -438,7 +429,7 @@ def run_inference(frame, session_id: str, expected_duck_count: int = 18,
         "id_events":               list(id_events),
         "reasons":                 reasons,
         "detections":              detections,
-        "thumbnails":              session["thumbnails"],
+        "thumbnails":              [dict(t) for t in session["thumbnails"]],
         "is_anomaly_frame":        is_anomaly,
         "video_width":             frame.shape[1],
         "video_height":            frame.shape[0],

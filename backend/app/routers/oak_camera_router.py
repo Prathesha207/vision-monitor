@@ -617,10 +617,11 @@ async def inference_ws(websocket: WebSocket, session_id: str):
 
             results_sent += 1
 
-            # Terminal result — send it, then close cleanly
+            # Terminal result — send it (without raw ndarray), then close cleanly
             if result.get("done"):
                 logger.info(f"[INFERENCE WS] Terminal result received (status={result.get('status')}) — closing")
-                await websocket.send_json(result)
+                done_payload = {k: v for k, v in result.items() if k != "_raw_frame"}
+                await websocket.send_json(done_payload)
                 break
 
             logger.info(
@@ -634,13 +635,20 @@ async def inference_ws(websocket: WebSocket, session_id: str):
 
             ws_result = dict(result)
             if "_raw_frame" in ws_result:
-                import cv2, base64, asyncio
+                import cv2
+                import base64
                 frame = ws_result.pop("_raw_frame")
                 loop = asyncio.get_running_loop()
-                def _encode():
-                    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
-                    return "data:image/jpeg;base64," + base64.b64encode(buf).decode()
-                ws_result["frame"] = await loop.run_in_executor(None, _encode)
+
+                def _encode(f=frame):
+                    ok_jpg, buf = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    if not ok_jpg:
+                        return None
+                    return "data:image/jpeg;base64," + base64.b64encode(buf).decode("ascii")
+
+                encoded_frame = await loop.run_in_executor(None, _encode)
+                if encoded_frame:
+                    ws_result["frame"] = encoded_frame
 
             await websocket.send_json(ws_result)
 

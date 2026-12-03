@@ -413,19 +413,22 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
               />
             )}
 
-            {/* STREAM VIEWPORT: If backend session is active (video or camera), render via <img> to support MJPEG streaming */}
+            {/* STREAM VIEWPORT: If backend session is active (video or camera), render via <img> to support MJPEG streaming or paired WS frames */}
             {(videoSessionId || cameraRecordSessionId || isCameraSource) ? (
               <img
                 ref={cameraImgRef}
                 crossOrigin="anonymous"
+                decoding="sync"
                 src={
                   hasCameraRecording
                     ? (isRunning
-                      ? `${getApiBaseUrl()}/video/stream/${cameraRecordSessionId}?t=${streamCacheBuster}`
+                      ? (lastVideoFrame || `${getApiBaseUrl()}/video/stream/${cameraRecordSessionId}?t=${streamCacheBuster}`)
                       : `${getApiBaseUrl()}/video/last_frame/${cameraRecordSessionId}?t=${streamCacheBuster}`)
                     : isCameraSource
-                      ? `${getApiBaseUrl()}/oak/inference/stream/live?t=${streamCacheBuster}`
-                      : effectiveVideoUrl
+                      ? (isRunning && feedMode === 'inference' && lastCameraFrame
+                        ? lastCameraFrame
+                        : `${getApiBaseUrl()}/oak/inference/stream/live?t=${streamCacheBuster}`)
+                      : (isRunning && lastVideoFrame ? lastVideoFrame : effectiveVideoUrl)
                 }
                 className={`absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain ${streamError && effectiveBackdrop ? 'opacity-0' : 'opacity-100'
                   }`}

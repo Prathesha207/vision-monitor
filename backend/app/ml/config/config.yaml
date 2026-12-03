@@ -15,6 +15,13 @@ output:
                                    # null = keep them in memory only (tc.templates())
   template_margin: 0.15            # template crop = the toy's box + this share of its width / height on each side
   template_jpeg_quality: 90        # JPEG quality of templates / thumbnails (0-100)
+  retemplate_on_id_move: true      # 1.4.3: when an ID moves to another toy (swapped, re-matched after toys were put back) its template
+                                   # picture is taken again from the toy that now has it (Farhan_2026: #20 showed the blue toy that
+                                   # held #20 for 1.5 s). Pictures only - counts / IDs unchanged. false = first picture kept (1.4.2)
+  retemplate_on_back: true         # 1.4.3: when a missing ID is given to a toy coming back, its template picture is taken again from
+                                   # that toy, so the picture always shows the toy that holds the ID now (Farhan_2026: the new pale duck
+                                   # took missing #15 - #15's picture now shows it, until the ID goes back to the right toy and is
+                                   # taken again). Pictures only - counts / IDs unchanged. false = picture kept (as 1.4.2)
   fps_window: 30                   # result 'fps' = frames processed per second over the last this many frames
   mask_anomalies:                  # ANOMALY 'false_mask' = two masks on one toy (traycount/_anomaly.py)
     use: false                     # 1.3.1 (team request 2026-11-25): false = the mask-leak anomalies 'false_mask' and 'mask_missing'

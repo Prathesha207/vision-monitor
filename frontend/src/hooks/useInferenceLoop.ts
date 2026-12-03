@@ -29,6 +29,7 @@ export function useInferenceLoop({
   uptimeSeconds,
   setUptimeSeconds,
   setLastCameraFrame,
+  setLastVideoFrame,
 }: {
   sourceType: StreamSourceType;
   videoSessionId: string | null;
@@ -51,7 +52,8 @@ export function useInferenceLoop({
   setFramesProcessed: (val: number) => void;
   uptimeSeconds: number;
   setUptimeSeconds: (val: number) => void;
-  setLastCameraFrame?: (frame: string) => void;
+  setLastCameraFrame?: (frame: string | undefined) => void;
+  setLastVideoFrame?: (frame: string | undefined) => void;
 }) {
   const seenIdEventsRef = useRef<Set<string>>(new Set());
 
@@ -138,7 +140,7 @@ export function useInferenceLoop({
               return;
             }
 
-            if (data.frame && setLastCameraFrame) {
+            if (typeof data.frame === 'string' && data.frame.startsWith('data:image') && setLastCameraFrame) {
               setLastCameraFrame(data.frame);
             }
             if (data.status !== 'queued' && data.status !== 'idle') {
@@ -176,6 +178,60 @@ export function useInferenceLoop({
     let isMounted = true;
     let timeoutId: ReturnType<typeof setTimeout>;
     let consecutive404s = 0;
+    let ws: WebSocket | null = null;
+    let wsReceivedTerminal = false;
+    let fallbackStarted = false;
+
+    const applyVideoTelemetry = (data: any): boolean => {
+      if (!isMounted) return true;
+      useInferenceStore.getState().setStats(data);
+
+      // Update frame + masks in the same synchronous handler so React batches
+      // them in one render with zero frame-lag between pixels and SVG polygons.
+      if (typeof data.frame === 'string' && data.frame.startsWith('data:image') && setLastVideoFrame) {
+        setLastVideoFrame(data.frame);
+      }
+
+      if (data.status === 'error' || data.status === 'stopped') {
+        wsReceivedTerminal = true;
+        setIsRunning(false);
+        if (data.status === 'error') {
+          const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Video inference failed';
+          showToast('error', `Inference failed: ${errDetail}`);
+          addLog(`Inference failed: ${errDetail}`, 'anomaly');
+        }
+        return true;
+      }
+
+      if (data.status !== 'queued' && data.status !== 'idle') {
+        setFps(data.fps || 0);
+        setFramesProcessed(data.frames_processed || 0);
+        setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.fps || 30)));
+
+        if (data.video_width && data.video_height) {
+          setVideoDimensions({ width: data.video_width, height: data.video_height });
+        }
+
+        const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
+        const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
+        processIdEvents(data.id_events);
+        const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
+
+        if (data.status !== 'HAND' && !data.hand_detected) {
+          setDucks(incomingDucks);
+        }
+
+        if (data.status === 'completed' || data.done) {
+          wsReceivedTerminal = true;
+          setIsRunning(false);
+          showToast('success', 'Video inference completed.');
+          addLog('Video inference processing completed.', 'success');
+          return true;
+        }
+      }
+
+      return false;
+    };
 
     const pollBackend = async () => {
       try {
@@ -197,45 +253,8 @@ export function useInferenceLoop({
         }
 
         const data = await res.json();
-        if (!isMounted) return;
-
-        useInferenceStore.getState().setStats(data);
-
-        if (data.status === 'error' || data.status === 'stopped' || data.done) {
-          setIsRunning(false);
-          if (data.status === 'error') {
-            const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Video inference failed';
-            showToast('error', `Inference failed: ${errDetail}`);
-            addLog(`Inference failed: ${errDetail}`, 'anomaly');
-          }
+        if (applyVideoTelemetry(data)) {
           return;
-        }
-
-        if (data.status !== 'queued' && data.status !== 'idle') {
-          setFps(data.fps || 0);
-          setFramesProcessed(data.frames_processed || 0);
-          setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.fps || 30)));
-
-          if (data.video_width && data.video_height) {
-            setVideoDimensions({ width: data.video_width, height: data.video_height });
-          }
-
-          const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
-          const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
-          processIdEvents(data.id_events);
-          const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
-
-          if (data.status !== "HAND" && !data.hand_detected) {
-            setDucks(incomingDucks);
-          }
-
-          if (data.status === 'completed') {
-            setIsRunning(false);
-            showToast('success', 'Video inference completed.');
-            addLog('Video inference processing completed.', 'success');
-            return;
-          }
-        
         }
 
         const pollInterval = Math.max(120, Math.min(250, Math.floor(1000 / (data?.fps || 15))));
@@ -243,7 +262,6 @@ export function useInferenceLoop({
           timeoutId = setTimeout(pollBackend, pollInterval);
         }
         return;
-
       } catch (err) {
         if (isMounted && isRunning) {
           timeoutId = setTimeout(pollBackend, 200);
@@ -251,10 +269,37 @@ export function useInferenceLoop({
       }
     };
 
-    pollBackend();
+    const startFallbackPolling = () => {
+      if (fallbackStarted || !isMounted || wsReceivedTerminal) return;
+      fallbackStarted = true;
+      pollBackend();
+    };
+
+    try {
+      const wsUrl = `${getApiBaseUrl().replace(/^http/, 'ws')}/video/ws/${sessionId}`;
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          applyVideoTelemetry(data);
+        } catch (e) {
+          console.error('Failed to parse video WS telemetry', e);
+        }
+      };
+      ws.onerror = () => {
+        startFallbackPolling();
+      };
+      ws.onclose = () => {
+        if (!wsReceivedTerminal && isMounted) {
+          startFallbackPolling();
+        }
+      };
+    } catch {
+      startFallbackPolling();
+    }
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && isMounted) {
+      if (document.visibilityState === 'visible' && isMounted && fallbackStarted) {
         clearTimeout(timeoutId);
         pollBackend();
       }
@@ -265,6 +310,7 @@ export function useInferenceLoop({
     return () => {
       isMounted = false;
       clearTimeout(timeoutId);
+      if (ws) ws.close();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleVisibilityChange);
     };
@@ -311,6 +357,7 @@ export function useInferenceLoop({
         await startVideoInference(cameraRecordSessionId);
         setIsStarting(false);
       } else if (isCameraMode) {
+        setLastCameraFrame?.(undefined);
         setIsStarting(true);
         await startCameraPipeline();
         setIsStarting(false);
@@ -331,6 +378,7 @@ export function useInferenceLoop({
         setDucks([]);
         useInferenceStore.getState().resetStats();
         resetBBoxCache();
+        setLastVideoFrame?.(undefined);
         await startVideoInference();
       }
     }
@@ -365,6 +413,8 @@ export function useInferenceLoop({
     seenIdEventsRef.current.clear();
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
+    setLastCameraFrame?.(undefined);
+    setLastVideoFrame?.(undefined);
 
     showToast('info', 'Inference stopped • Ready for new inference');
     addLog('Inference stopped • Canvas, detections, and cards cleared.', 'info');
@@ -432,6 +482,8 @@ export function useInferenceLoop({
     seenIdEventsRef.current.clear();
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
+    setLastCameraFrame?.(undefined);
+    setLastVideoFrame?.(undefined);
 
     clearSessionIds?.();
 
@@ -453,6 +505,7 @@ export function useInferenceLoop({
       seenIdEventsRef.current.clear();
       useInferenceStore.getState().resetStats();
       resetBBoxCache();
+      setLastVideoFrame?.(undefined);
       void startVideoInference();
       return;
     }
@@ -460,6 +513,7 @@ export function useInferenceLoop({
     if (isCameraMode && cameraRecordSessionId) {
       // Resuming inference on a loaded recording — video-service path with GPU guard
       playWaterDropSound();
+      setLastVideoFrame?.(undefined);
       (async () => {
         try { await cameraService.stopLiveInference(); } catch (e) { }
         try { await cameraService.stopStream(); } catch (e) { }
@@ -475,6 +529,7 @@ export function useInferenceLoop({
     setDucks([]);
     useInferenceStore.getState().resetStats();
     resetBBoxCache();
+    setLastCameraFrame?.(undefined);
     setIsStarting(true);
     if (isCameraMode) {
       (async () => {

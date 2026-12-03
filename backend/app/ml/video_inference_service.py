@@ -21,6 +21,7 @@ Main exports:
 
 import tempfile
 import asyncio
+import base64
 import os
 import queue
 import sys
@@ -46,7 +47,12 @@ except ImportError:
 
 from app.ml import app_state  # shared GPU mutual-exclusion flag with training_service.py
                                # AND with camera_inference_service.py (video vs camera)
-from app.ml.ml_result_utils import accumulate_id_events
+from app.ml.ml_result_utils import (
+    accumulate_id_events,
+    apply_id_event_thumbnails,
+    resolve_cached_thumb_uri,
+    sync_thumbnail_gallery,
+)
 from app.core.logger import setup_logger
 
 logger = setup_logger("video-inference")
@@ -169,6 +175,7 @@ class VideoInferenceService:
         self.sessions[session_id] = {
             "status": "queued",
             "queue": asyncio.Queue(maxsize=2),
+            "ws_subscribers": set(),
             "expected_ducks": expected_ducks,
             "original_filename": original_filename,
             "analyzer": None,
@@ -550,8 +557,9 @@ class VideoInferenceService:
                 pending = None
                 max_consecutive_failures = 30
                 per_frame_timeout_s = 20.0
-                thumb_uri_cache: Dict[int, str] = {}
+                thumb_uri_cache: Dict[int, tuple] = {}
                 thumb_entries_by_id: Dict[int, Dict[str, Any]] = {}
+                event_thumb_overrides: Dict[int, tuple] = {}
 
                 # Pipelined video prefetch reader: decodes next frames concurrently while GPU runs process_frame()
                 reader_stop = threading.Event()
@@ -601,21 +609,25 @@ class VideoInferenceService:
                 loop = asyncio.get_running_loop()
                 io_queue = queue.Queue(maxsize=8)
 
-                def _push_stream_frame(fb: bytes):
+                def _push_stream_frame(fb: bytes, ws_msg: Optional[Dict[str, Any]] = None):
                     try:
                         if session["queue"].full():
                             session["queue"].get_nowait()
                         session["queue"].put_nowait(fb)
                     except Exception:
                         pass
+                    if ws_msg is not None:
+                        self._push_ws_payload(session_id, ws_msg)
 
                 def _io_worker():
                     while True:
                         item = io_queue.get()
                         if item is None:
                             break
-                        f_i, raw_f, drawn_f = item
+                        f_i, raw_f, drawn_f, stats_snap = item
                         try:
+                            if not self._is_current_run(session_id, run_seq):
+                                continue
                             if out_writer is not None and drawn_f is not None:
                                 out_writer.write(drawn_f)
                             ok_jpg, buf = cv2.imencode(".jpg", raw_f, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
@@ -628,8 +640,12 @@ class VideoInferenceService:
                                             lf.write(frame_bytes)
                                     except Exception:
                                         pass
+                                ws_msg = None
+                                if stats_snap is not None and session.get("ws_subscribers"):
+                                    frame_b64 = "data:image/jpeg;base64," + base64.b64encode(frame_bytes).decode("ascii")
+                                    ws_msg = {**stats_snap, "frame": frame_b64}
                                 if not loop.is_closed():
-                                    loop.call_soon_threadsafe(_push_stream_frame, frame_bytes)
+                                    loop.call_soon_threadsafe(_push_stream_frame, frame_bytes, ws_msg)
                         except Exception as io_err:
                             logger.warning(f"Background frame I/O error on frame {f_i}: {io_err}")
 
@@ -749,17 +765,12 @@ class VideoInferenceService:
                     if not self._is_current_run(session_id, run_seq):
                         break
 
-                    # Offload MP4 write + JPEG stream encoding to background I/O thread
-                    try:
-                        io_queue.put_nowait((frame_idx, frame, annotated_frame))
-                    except queue.Full:
-                        await loop.run_in_executor(self._io_executor, io_queue.put, (frame_idx, frame, annotated_frame))
-
                     status = result.get("status", session["status"])
                     counts = result.get("counts") or {}
                     detected_ducks = counts.get("ducks", 0) if counts else session["expected_ducks"]
                     other_count = counts.get("non_ducks", 0) if counts else 0
                     missing_ids  = list(result.get("missing_ids", []))
+                    missing_other_ids = list(result.get("missing_other_ids", []))
                     added_ids    = list(result.get("added_ids", []))
                     excess_ids   = list(result.get("excess_ids", []))
                     excess_count = result.get("excess_count", len(excess_ids))
@@ -802,11 +813,15 @@ class VideoInferenceService:
                                 if int(fid) not in raw_thumbs:
                                     raw_thumbs[int(fid)] = m_img
 
+                    # Mirror live crops from ID-change events into raw_thumbs so gallery cards always match Events
+                    raw_id_events = result.get("id_events")
+                    apply_id_event_thumbnails(raw_thumbs, raw_id_events, event_thumb_overrides)
+
                     # Extract and accumulate traycount 1.3.1+/1.4.0 ID events (new, back, missing, swapped, rematched, sudden_jump)
                     id_events = session["stats"].setdefault("id_events", [])
                     accumulate_id_events(
                         id_events,
-                        result.get("id_events"),
+                        raw_id_events,
                         int(result.get("frame_index", frame_idx)),
                         raw_thumbs,
                     )
@@ -832,11 +847,7 @@ class VideoInferenceService:
                         is_mask_missing = toy_id in mask_missing_ids
                         is_toy_anomaly = is_excess or (not is_duck) or (toy_id in other_ids) or is_false_mask or is_mask_missing
 
-                        thumb_uri = thumb_uri_cache.get(toy_id)
-                        if thumb_uri is None and toy_id in raw_thumbs:
-                            raw_b = raw_thumbs[toy_id]
-                            thumb_uri = raw_b if str(raw_b).startswith("data:image") else f"data:image/jpeg;base64,{raw_b}"
-                            thumb_uri_cache[toy_id] = thumb_uri
+                        thumb_uri = resolve_cached_thumb_uri(toy_id, raw_thumbs.get(toy_id), thumb_uri_cache)
 
                         detections.append({
                             "id": toy_id,
@@ -862,10 +873,7 @@ class VideoInferenceService:
                         for fid in m.get("ids", []):
                             fid_int = int(fid)
                             if not any(d.get("id") == fid_int for d in detections):
-                                thumb_uri = None
-                                if fid_int in raw_thumbs:
-                                    raw_b = raw_thumbs[fid_int]
-                                    thumb_uri = raw_b if str(raw_b).startswith("data:image") else f"data:image/jpeg;base64,{raw_b}"
+                                thumb_uri = resolve_cached_thumb_uri(fid_int, raw_thumbs.get(fid_int), thumb_uri_cache)
                                 detections.append({
                                     "id": fid_int,
                                     "species": "Duck",
@@ -881,43 +889,21 @@ class VideoInferenceService:
                                     "thumbnail": thumb_uri,
                                 })
 
-                    # 3. Accumulate thumbnails for gallery (O(1) dict lookup + URI cache)
-                    for toy_id, b64_str in raw_thumbs.items():
-                        if not b64_str:
-                            continue
-                        b64_uri = thumb_uri_cache.get(toy_id)
-                        if b64_uri is None:
-                            b64_uri = b64_str if str(b64_str).startswith("data:image") else f"data:image/jpeg;base64,{b64_str}"
-                            thumb_uri_cache[toy_id] = b64_uri
-                        if toy_id in missing_ids:
-                            evt = "missing"
-                        elif toy_id in false_mask_ids:
-                            evt = "false_mask"
-                        elif toy_id in mask_missing_ids:
-                            evt = "mask_missing"
-                        elif toy_id in excess_ids:
-                            evt = "excess"
-                        elif toy_id in added_ids:
-                            evt = "added"
-                        elif toy_id in other_ids:
-                            evt = "other_present"
-                        else:
-                            evt = "confirmed"
-
-                        existing_entry = thumb_entries_by_id.get(toy_id)
-                        if existing_entry is not None:
-                            existing_entry["event"] = evt
-                            if not existing_entry.get("thumbnail") and b64_uri:
-                                existing_entry["thumbnail"] = b64_uri
-                        else:
-                            thumb_entry = {
-                                "id": toy_id,
-                                "event": evt,
-                                "thumbnail": b64_uri,
-                                "frame": frame_idx,
-                            }
-                            thumb_entries_by_id[toy_id] = thumb_entry
-                            session["stats"]["thumbnails"].append(thumb_entry)
+                    # 3. Accumulate and refresh thumbnails (updates when traycount 1.4.3 re-templates moved/returned IDs)
+                    sync_thumbnail_gallery(
+                        thumbnails_list=session["stats"]["thumbnails"],
+                        entries_by_id=thumb_entries_by_id,
+                        raw_thumbs=raw_thumbs,
+                        thumb_cache=thumb_uri_cache,
+                        frame_idx=frame_idx,
+                        missing_ids=missing_ids,
+                        missing_other_ids=missing_other_ids,
+                        false_mask_ids=false_mask_ids,
+                        mask_missing_ids=mask_missing_ids,
+                        excess_ids=excess_ids,
+                        added_ids=added_ids,
+                        other_ids=other_ids,
+                    )
 
                     elapsed = time.perf_counter() - start_time
                     fps = frame_idx / elapsed if elapsed > 0 else 0
@@ -938,14 +924,14 @@ class VideoInferenceService:
                         latency_val = 0
                     ml_fps = round(ml_frames_counted / ml_total_time_s, 1) if ml_total_time_s > 0 else 0.0
 
-                    session["stats"].update({
+                    stats_snapshot = {
                         "status":                 status,
                         "frames_processed":       frame_idx,
                         "frame":                  result.get("frame_index", frame_idx),
                         "progress":               round(progress, 1),
                         "fps":                    round(fps, 1),
                         "ml_fps":                 ml_fps,
-                        "overall_fps":             round(fps, 1),
+                        "overall_fps":            round(fps, 1),
                         "latency_ms":             latency_val,
                         "latency_breakdown":      raw_latency,
                         "detected_duck_count":    detected_ducks,
@@ -955,20 +941,36 @@ class VideoInferenceService:
                         "anchor_locked":          anchor_locked,
                         "hand_detected":          hand_detected,
                         "missing_ids":            missing_ids,
+                        "missing_other_ids":      missing_other_ids,
                         "missing_count":          len(missing_ids),
                         "added_ids":              added_ids,
                         "added_count":            len(added_ids),
                         "excess_ids":             excess_ids,
                         "excess_count":           excess_count,
                         "other_ids":              other_ids,
-                        "mask_anomalies":          mask_anomalies,
-                        "id_events":               list(id_events),
+                        "mask_anomalies":         mask_anomalies,
+                        "id_events":              list(id_events),
                         "reasons":                reasons,
                         "detections":             detections,
                         "is_anomaly_frame":       is_anomaly_frame,
                         "video_width":            width,
                         "video_height":           height,
-                    })
+                    }
+                    session["stats"].update(stats_snapshot)
+                    ws_snapshot = {
+                        **stats_snapshot,
+                        "thumbnails": [dict(t) for t in session["stats"]["thumbnails"]],
+                    }
+
+                    # Enqueue frame + matching stats snapshot together so WS emits 0-lag frame-locked telemetry
+                    try:
+                        io_queue.put_nowait((frame_idx, frame, annotated_frame, ws_snapshot))
+                    except queue.Full:
+                        await loop.run_in_executor(
+                            self._io_executor,
+                            io_queue.put,
+                            (frame_idx, frame, annotated_frame, ws_snapshot),
+                        )
                     
                     # Yield control back to loop so FastAPI can serve other requests and check for stop signals
                     if session["stop_event"].is_set():
@@ -1149,11 +1151,61 @@ class VideoInferenceService:
 
         self._io_executor.submit(_do_archive)
 
+    def subscribe_ws(self, session_id: str) -> Optional[asyncio.Queue]:
+        session = self.sessions.get(session_id)
+        if not session:
+            return None
+        q: asyncio.Queue = asyncio.Queue(maxsize=4)
+        session.setdefault("ws_subscribers", set()).add(q)
+
+        # Send initial snapshot (especially if session already completed/stopped before WS connected)
+        stats_copy = dict(session.get("stats") or {})
+        last_bytes = session.get("last_frame_bytes")
+        if last_bytes:
+            stats_copy["frame"] = "data:image/jpeg;base64," + base64.b64encode(last_bytes).decode("ascii")
+        cur_status = stats_copy.get("status") or session.get("status")
+        if cur_status in ("completed", "stopped", "error"):
+            stats_copy["done"] = True
+            q.put_nowait(stats_copy)
+            q.put_nowait(None)
+        elif stats_copy.get("frames_processed", 0) > 0:
+            q.put_nowait(stats_copy)
+        return q
+
+    def unsubscribe_ws(self, session_id: str, q: asyncio.Queue):
+        session = self.sessions.get(session_id)
+        if not session:
+            return
+        subscribers = session.get("ws_subscribers")
+        if subscribers is not None:
+            subscribers.discard(q)
+
+    def _push_ws_payload(self, session_id: str, payload: Optional[Dict[str, Any]]):
+        session = self.sessions.get(session_id)
+        if not session:
+            return
+        for sub_q in list(session.get("ws_subscribers") or ()):
+            try:
+                if sub_q.full():
+                    try:
+                        sub_q.get_nowait()
+                    except (asyncio.QueueEmpty, ValueError):
+                        pass
+                sub_q.put_nowait(payload)
+            except Exception:
+                pass
+
     async def _cleanup_session(self, session_id: str):
         session = self.sessions.get(session_id)
         if not session:
             return
-            
+
+        # Emit final status snapshot + termination sentinel to WebSocket subscribers
+        final_stats = dict(session.get("stats") or {})
+        final_stats["done"] = True
+        self._push_ws_payload(session_id, final_stats)
+        self._push_ws_payload(session_id, None)
+
         # Send graceful termination to the stream generator.
         # Drain a slot if full to make room, then always put None sentinel in sequence.
         try:

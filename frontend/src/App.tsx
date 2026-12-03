@@ -271,6 +271,7 @@ export default function App() {
     uptimeSeconds,
     setUptimeSeconds,
     setLastCameraFrame,
+    setLastVideoFrame,
   });
 
   // Recalculate derived values that depend on inference state.

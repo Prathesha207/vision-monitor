@@ -25,7 +25,7 @@ const isExcessDuck = (d: DuckEntity) =>
     (d as any).excess === true
   );
 const isOtherDuck = (d: DuckEntity) =>
-  !d.provisional && (
+  !d.provisional && !isMissingDuck(d) && (
     d.statusEvent === 'other_present' ||
     d.id.startsWith('other-') ||
     (d.species !== 'Duck' && d.species !== 'Hand')
@@ -57,8 +57,8 @@ const DetectionCropCanvas = React.memo(({ duck }: DetectionCropCanvasProps) => {
   }
 
   return (
-    <div className="w-full h-full flex items-center justify-center overflow-hidden bg-black/5">
-      <span className="font-bold text-xs opacity-20 text-[var(--text-primary)]">?</span>
+    <div className="w-full h-full flex items-center justify-center overflow-hidden bg-stone-800">
+      <span className="font-bold text-xs text-stone-400">?</span>
     </div>
   );
 }, (previous, next) => previous.duck.id === next.duck.id && previous.duck.thumbnail === next.duck.thumbnail);
@@ -86,6 +86,7 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
 }) => {
   const isProvisional = duck.provisional === true;
   const isMissing = isMissingDuck(duck);
+  const isMissingOther = isMissing && duck.species === 'Unknown';
   const isFalseMask = isFalseMaskDuck(duck);
   const isExcess = isExcessDuck(duck);
   const isOther = isOtherDuck(duck);
@@ -106,7 +107,11 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
   };
 
   let borderClasses = 'border border-[var(--border-color)] bg-[var(--bg-card)] hover:border-[var(--accent-pond)]';
-  if (isMissing) {
+  if (isMissingOther) {
+    borderClasses = isSelected
+      ? 'border border-dashed border-rose-400 bg-rose-500/25 shadow-[0_0_8px_rgba(244,63,94,0.3)]'
+      : 'border border-dashed border-rose-500 dark:border-rose-400 bg-rose-500/10 hover:border-rose-500';
+  } else if (isMissing) {
     borderClasses = isSelected
       ? 'border border-dashed border-amber-400 bg-amber-500/25 shadow-[0_0_8px_rgba(245,158,11,0.3)]'
       : 'border border-dashed border-amber-500 dark:border-amber-400 bg-amber-500/10 hover:border-amber-500';
@@ -134,7 +139,8 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
     borderClasses = 'border border-[var(--accent-pond)] bg-[var(--accent-pond-subtle)] shadow-[0_0_8px_rgba(52,211,153,0.3)]';
   }
 
-  const badgeLabel = isMissing ? 'MISSED'
+  const badgeLabel = isMissingOther ? 'OTHER MISSED'
+    : isMissing ? 'MISSED'
     : isFalseMask ? 'EXCESS MASK'
       : isExcess ? 'EXCESS'
         : isOther ? 'OTHER'
@@ -143,7 +149,9 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
               : isProvisional ? 'WARM'
                 : 'OK';
 
-  const barColorClasses = isMissing
+  const barColorClasses = isMissingOther
+    ? 'bg-[var(--status-anomaly-bg)] border-[var(--status-anomaly-border)] text-[var(--status-anomaly-text)]'
+    : isMissing
     ? 'bg-[var(--status-warn-bg)] border-[var(--status-warn-border)] text-[var(--status-warn-text)]'
     : isFalseMask
       ? 'bg-[var(--status-anomaly-bg)] border-[var(--status-anomaly-border)] text-[var(--status-anomaly-text)]'
@@ -161,7 +169,7 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
     <div
       onClick={handleClick}
       className={`flex flex-col h-full w-full rounded-md overflow-hidden shadow-2xs group cursor-pointer transition-colors min-h-0 select-none relative ${borderClasses}`}
-      title={`#${duck.id} ${duck.species === 'Unknown' ? 'Non-duck' : duck.species} (${(duck.confidence * 100).toFixed(0)}%) - ${isMissing ? 'MISSING' : isFalseMask ? 'EXCESS MASK / FALSE MASK' : isExcess ? 'EXCESS DUCK' : isNew ? 'NEW DETECTION' : isOther ? 'OTHER SPECIES' : isCountMismatch ? 'COUNT MISMATCH' : 'NORMAL'
+      title={`#${duck.id} ${duck.species === 'Unknown' ? 'Non-duck' : duck.species} (${(duck.confidence * 100).toFixed(0)}%) - ${isMissingOther ? 'NON-DUCK MISSING' : isMissing ? 'MISSING' : isFalseMask ? 'EXCESS MASK / FALSE MASK' : isExcess ? 'EXCESS DUCK' : isNew ? 'NEW DETECTION' : isOther ? 'OTHER SPECIES' : isCountMismatch ? 'COUNT MISMATCH' : 'NORMAL'
         }`}
     >
       <div className="relative w-full flex-1 min-h-0 overflow-hidden bg-stone-800 flex items-center justify-center">
@@ -169,8 +177,8 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
 
         {isMissing && (
           <div
-            className="absolute top-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-amber-600 text-white flex items-center justify-center shadow-xs ring-1 ring-white/30"
-            title="Missing"
+            className={`absolute top-0.5 right-0.5 w-3.5 h-3.5 rounded-full ${isMissingOther ? 'bg-rose-600' : 'bg-amber-600'} text-white flex items-center justify-center shadow-xs ring-1 ring-white/30`}
+            title={isMissingOther ? 'Non-duck missing' : 'Missing'}
           >
             <EyeOff className="w-2 h-2" />
           </div>
@@ -218,7 +226,8 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
 
       <div className={`flex items-center justify-between px-1 py-0.5 gap-1 border-t shrink-0 font-bold ${barColorClasses}`}>
         <div className="flex items-center gap-1 min-w-0 flex-nowrap whitespace-nowrap overflow-hidden">
-          <span className={`w-1.5 h-1.5 rounded-full shrink-0 flex-none self-center ${isMissing ? 'bg-amber-500 animate-pulse'
+          <span className={`w-1.5 h-1.5 rounded-full shrink-0 flex-none self-center ${isMissingOther ? 'bg-rose-500 animate-pulse'
+            : isMissing ? 'bg-amber-500 animate-pulse'
             : isFalseMask ? 'bg-rose-500 shadow-xs animate-pulse ring-1 ring-rose-500/60'
             : isExcess ? 'bg-amber-400 shadow-xs animate-pulse ring-1 ring-amber-400/60'
             : isNew ? 'bg-cyan-400 animate-pulse'
@@ -226,7 +235,7 @@ const DuckGalleryCard: React.FC<DuckGalleryCardProps> = memo(({
             : 'bg-[var(--status-normal-text)]'
             }`} />
           <span className={`${textSize} truncate font-mono font-bold leading-none select-none tracking-tight self-center`}>
-            {isFalseMask ? `#${duck.id.padStart(2, '0')} MASK` : isExcess ? `#${duck.id.padStart(2, '0')} EXC` : `#${duck.id.padStart(2, '0')}`}
+            {isMissingOther ? `#${duck.id.padStart(2, '0')} OTHER` : isFalseMask ? `#${duck.id.padStart(2, '0')} MASK` : isExcess ? `#${duck.id.padStart(2, '0')} EXC` : `#${duck.id.padStart(2, '0')}`}
           </span>
         </div>
       </div>

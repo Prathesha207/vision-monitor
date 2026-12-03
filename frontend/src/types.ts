@@ -11,6 +11,7 @@ export interface DuckEntity {
   y: number; // percentage 0 - 100
   width: number;
   height: number;
+  outline?: number[][][]; // normalized 0-100 polygon contours: [[[x%, y%], ...], ...]
   vx: number;
   vy: number;
   heading: number;

@@ -1599,8 +1599,9 @@ class OakCameraService:
                     result["total_videos"]  = self._total_videos
                     result["video_name"]    = self._current_video_name
 
-                if self._inference_offline:
-                    result["_raw_frame"] = frame
+                # Always attach the exact frame that ran through TrayCounter so
+                # /inference/ws/live sends image + masks/detections in lockstep.
+                result["_raw_frame"] = frame
 
                 # ── Push result to WebSocket ──────────────────────────────────
                 if self._inference_result_queue is not None and self._inference_loop is not None:

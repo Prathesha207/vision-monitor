@@ -111,10 +111,24 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
   setStats: (newStats) => set((state) => {
     let mergedThumbnails = state.stats.thumbnails || [];
     if (Array.isArray(newStats.thumbnails) && newStats.thumbnails.length > 0) {
-      const existing = new Set(mergedThumbnails.map((t: any) => `${t.id}_${t.event}`));
-      const fresh = newStats.thumbnails.filter((t: any) => !existing.has(`${t.id}_${t.event}`));
-      if (fresh.length > 0) {
-        mergedThumbnails = [...mergedThumbnails, ...fresh];
+      const byId = new Map<string, any>();
+      mergedThumbnails.forEach((t: any) => {
+        byId.set(String(t.id), t);
+      });
+      let changed = false;
+      newStats.thumbnails.forEach((t: any) => {
+        const key = String(t.id);
+        const prev = byId.get(key);
+        if (!prev || prev.thumbnail !== t.thumbnail || prev.event !== t.event || prev.frame !== t.frame) {
+          byId.set(key, {
+            ...t,
+            thumbnail: t.thumbnail || prev?.thumbnail,
+          });
+          changed = true;
+        }
+      });
+      if (changed) {
+        mergedThumbnails = Array.from(byId.values());
       }
     }
     return {

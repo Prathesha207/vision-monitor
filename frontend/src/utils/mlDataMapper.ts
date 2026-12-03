@@ -22,12 +22,32 @@ import { useInferenceStore } from '../store/inferenceStore';
  *      per-detection `excess` flag) -- so a single noisy frame could flag an
  *      anomaly a beat before (or in cases the) backend itself ever would.
  */
-// Persistent cache of last known valid bounding box coordinates for each duck ID
-const lastKnownBBoxes = new Map<string, { x: number; y: number; width: number; height: number }>();
+// Persistent cache of last known valid bounding box, mask outline, and thumbnail per duck ID
+const lastKnownBBoxes = new Map<string, { x: number; y: number; width: number; height: number; outline?: number[][][] }>();
+const lastKnownThumbnails = new Map<string, string>();
 
 export const resetBBoxCache = () => {
   lastKnownBBoxes.clear();
+  lastKnownThumbnails.clear();
 };
+
+function normalizeOutline(rawOutline: unknown, vw: number, vh: number): number[][][] | undefined {
+  if (!Array.isArray(rawOutline) || vw <= 0 || vh <= 0) return undefined;
+  const polys: number[][][] = [];
+  for (const poly of rawOutline) {
+    if (!Array.isArray(poly) || poly.length < 3) continue;
+    const pts: number[][] = [];
+    for (const pt of poly) {
+      if (Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+        pts.push([(pt[0] / vw) * 100, (pt[1] / vh) * 100]);
+      }
+    }
+    if (pts.length >= 3) {
+      polys.push(pts);
+    }
+  }
+  return polys.length > 0 ? polys : undefined;
+}
 
 function computeIoU(b1: number[], b2: number[]): number {
   const x1 = Math.max(b1[0], b2[0]);
@@ -45,6 +65,7 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
   const incomingDucks: DuckEntity[] = [];
   const addedIds = data.added_ids || [];
   const missingIds = data.missing_ids || [];
+  const missingOtherIds = data.missing_other_ids || [];
   const excessIds = data.excess_ids || [];
   const maskAnomalies = Array.isArray(data.mask_anomalies) ? data.mask_anomalies : [];
   const falseMaskIds = maskAnomalies
@@ -63,6 +84,21 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
     ? useInferenceStore.getState().stats.thumbnails
     : [];
   const allThumbnails = rawDataThumbs.length >= storeThumbs.length ? rawDataThumbs : storeThumbs;
+  allThumbnails.forEach((t: any) => {
+    if (t && t.id !== undefined && t.id !== null && t.thumbnail) {
+      lastKnownThumbnails.set(String(t.id), t.thumbnail);
+    }
+  });
+  if (Array.isArray(data.id_events)) {
+    data.id_events.forEach((ev: any) => {
+      if (!ev || ev.type === 'missing' || ev.type === 'sudden_jump' || !ev.thumbnails) return;
+      Object.entries(ev.thumbnails).forEach(([tid, src]) => {
+        if (typeof src === 'string' && src) {
+          lastKnownThumbnails.set(String(tid), src);
+        }
+      });
+    });
+  }
 
   // BUG FIX: analyzer.py votes on `too_many_ducks` / `too_few_ducks` over a
   // shake-smoothing window (self.count_history / anomaly_smoothing_frames) and
@@ -149,9 +185,18 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
       const thumbObj = allThumbnails.slice().reverse().find((t: any) =>
         (String(t.id) === rawId || Number(t.id) === Number(rawId)) && (isOther ? t.event === 'other_present' : t.event !== 'other_present')
       );
-      const isMissingDetection = !isProvisional && (d.status === 'missing' || missingIds.includes(displayId) || missingIds.includes(Number(displayId)));
+      const normalizedOutline = normalizeOutline(d.outline, vw, vh);
+      let activeOutline = normalizedOutline;
+
+      const isMissingDetection = !isProvisional && (
+        d.status === 'missing' ||
+        missingIds.includes(displayId) ||
+        missingIds.includes(Number(displayId)) ||
+        missingOtherIds.includes(rawId) ||
+        missingOtherIds.includes(Number(rawId))
+      );
       if (pw > 0 && ph > 0 && px >= 0 && py >= 0) {
-        lastKnownBBoxes.set(displayId, { x: px, y: py, width: pw, height: ph });
+        lastKnownBBoxes.set(displayId, { x: px, y: py, width: pw, height: ph, outline: normalizedOutline ?? lastKnownBBoxes.get(displayId)?.outline });
       } else if (isMissingDetection) {
         const cached = lastKnownBBoxes.get(displayId);
         if (cached) {
@@ -159,6 +204,9 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
           py = cached.y;
           pw = cached.width;
           ph = cached.height;
+          if (!activeOutline) {
+            activeOutline = cached.outline;
+          }
         }
       }
 
@@ -210,6 +258,11 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
         d.isAnomaly === true
       );
 
+      const resolvedThumb = (d as any).thumbnail || thumbObj?.thumbnail || lastKnownThumbnails.get(displayId) || lastKnownThumbnails.get(rawId);
+      if (resolvedThumb) {
+        lastKnownThumbnails.set(displayId, resolvedThumb);
+      }
+
       incomingDucks.push({
         id: displayId,
         species: isHand ? 'Hand' : isDuck ? 'Duck' : 'Unknown',
@@ -225,11 +278,12 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
         y: py,
         width: pw,
         height: ph,
+        outline: activeOutline,
         vx: 0,
         vy: 0,
         heading: 0,
         isAnomaly: isAnomaly,
-        thumbnail: (d as any).thumbnail || thumbObj?.thumbnail,
+        thumbnail: resolvedThumb,
         provisional: isProvisional,
         statusEvent: isHand ? 'hand_present' : eventStatus,
         handDetected: isHand,
@@ -247,16 +301,25 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
   // it is a session-wide gallery cache and would otherwise turn normal later
   // frames into stale missing/anomaly frames.
   const resolvedMissingIds = new Set<string>();
+  const missingOtherIdSet = new Set<string>();
 
   if (!isWarmingUp) {
     missingIds.forEach((mid: any) => resolvedMissingIds.add(String(mid)));
+    missingOtherIds.forEach((mid: any) => {
+      const s = String(mid);
+      resolvedMissingIds.add(s);
+      missingOtherIdSet.add(s);
+    });
   }
 
-  // Inject missing ducks so they appear in the gallery.
-  // They stay in their numeric position, displaying their last known thumbnail, styled as 'missing'.
+  // Inject missing ducks and missing non-ducks reported by ML so they appear in the gallery
+  // and on the canvas at their last known outline/position, styled as 'missing'.
   resolvedMissingIds.forEach((stringMid: string) => {
-    const existing = incomingDucks.find(d => String(d.id) === stringMid);
-    const cached = lastKnownBBoxes.get(stringMid);
+    const otherPrefixed = `other-${stringMid}`;
+    const existing = incomingDucks.find(
+      (d) => String(d.id) === stringMid || String(d.id) === otherPrefixed
+    );
+    const cached = lastKnownBBoxes.get(stringMid) ?? lastKnownBBoxes.get(otherPrefixed);
     if (existing) {
       existing.statusEvent = 'missing';
       existing.isAnomaly = true;
@@ -265,6 +328,9 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
         existing.y = cached.y;
         existing.width = cached.width;
         existing.height = cached.height;
+        if (!existing.outline && cached.outline) {
+          existing.outline = cached.outline;
+        }
       }
       return;
     }
@@ -272,17 +338,22 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
     const thumbObj = allThumbnails.slice().reverse().find((t: any) =>
       String(t.id) === stringMid || Number(t.id) === Number(stringMid)
     );
+    const resolvedThumb =
+      thumbObj?.thumbnail ||
+      lastKnownThumbnails.get(stringMid) ||
+      lastKnownThumbnails.get(otherPrefixed);
     incomingDucks.push({
       id: stringMid,
-      species: 'Duck',
+      species: missingOtherIdSet.has(stringMid) ? 'Unknown' : 'Duck',
       confidence: 0.0,
       x: cached ? cached.x : -100,
       y: cached ? cached.y : -100,
       width: cached ? cached.width : 0,
       height: cached ? cached.height : 0,
+      outline: cached?.outline,
       vx: 0, vy: 0, heading: 0,
       isAnomaly: true,
-      thumbnail: thumbObj?.thumbnail,
+      thumbnail: resolvedThumb,
       provisional: false,
       statusEvent: 'missing'
     });
@@ -316,7 +387,7 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
             vy: 0,
             heading: 0,
             isAnomaly: true,
-            thumbnail: thumbObj?.thumbnail,
+            thumbnail: thumbObj?.thumbnail || lastKnownThumbnails.get(idStr),
             provisional: false,
             statusEvent: m.type === 'false_mask' ? 'false_mask' : 'mask_missing',
             false_mask: m.type === 'false_mask',
@@ -352,7 +423,7 @@ export const mapDetectionsToDucks = (data: any, vw: number, vh: number, _fallbac
         vy: 0,
         heading: 0,
         isAnomaly: isExcess,
-        thumbnail: t.thumbnail,
+        thumbnail: t.thumbnail || lastKnownThumbnails.get(idStr),
         provisional: false,
         statusEvent: isExcess ? 'excess' : 'confirmed',
         excess: isExcess,

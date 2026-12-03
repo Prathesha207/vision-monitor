@@ -113,7 +113,9 @@ export function useAnomalyStatus({
       ? backendForeign
       : ducks.filter((duck) => duck.species === 'Unknown' && !duck.provisional).length;
     const missingIds = Array.isArray(backendStats.missing_ids) ? backendStats.missing_ids : [];
-    const hasMissingDuck = !isWarmingUp && !hasHand && backendReasons.includes('missing_duck');
+    const missingOtherIds = Array.isArray(backendStats.missing_other_ids) ? backendStats.missing_other_ids : [];
+    const allMissingIds = [...missingIds, ...missingOtherIds];
+    const hasMissingDuck = !isWarmingUp && !hasHand && (backendReasons.includes('missing_duck') || allMissingIds.length > 0);
     const difference = hasHand ? 0 : (detectedCount - expectedFromMl);
     const foreignSpecies = foreignCount > 0 ? ['Unknown'] : [];
 
@@ -167,13 +169,18 @@ export function useAnomalyStatus({
           subMessage = `+${Math.max(1, difference)} above expected count (${detectedCount} detected, ${expectedFromMl} expected)${excessStr}`;
         } else {
           type = 'UNDER_COUNT';
-          const missing = missingIds.length > 0 ? ` (Missing: ${missingIds.join(', ')})` : '';
-          subMessage = `${Math.abs(difference) || 1} missing ducks (${detectedCount} detected, ${expectedFromMl} expected)${missing}`;
+          const parts: string[] = [];
+          if (missingIds.length > 0) parts.push(`Ducks: ${missingIds.join(', ')}`);
+          if (missingOtherIds.length > 0) parts.push(`Non-ducks: ${missingOtherIds.join(', ')}`);
+          const missing = parts.length > 0 ? ` (Missing — ${parts.join(' | ')})` : '';
+          subMessage = `${Math.abs(difference) || allMissingIds.length || 1} missing from tray (${detectedCount} detected, ${expectedFromMl} expected)${missing}`;
         }
       } else if (hasMissingDuck) {
         type = 'MISSING_DUCK';
-        const missing = missingIds.length > 0 ? `: ${missingIds.join(', ')}` : '';
-        subMessage = `A tracked duck is missing from this frame${missing}.`;
+        const parts: string[] = [];
+        if (missingIds.length > 0) parts.push(`Ducks: ${missingIds.join(', ')}`);
+        if (missingOtherIds.length > 0) parts.push(`Non-ducks: ${missingOtherIds.join(', ')}`);
+        subMessage = parts.length > 0 ? `Missing from frame — ${parts.join(' | ')}.` : 'A tracked item is missing from this frame.';
       } else if (hasFalseMask) {
         type = 'FALSE_MASK';
         const maskList = Array.isArray(backendStats.mask_anomalies) ? backendStats.mask_anomalies : [];

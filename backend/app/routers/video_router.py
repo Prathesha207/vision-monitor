@@ -2,7 +2,7 @@ from typing import Optional
 import logging
 import tempfile
 import asyncio
-from fastapi import APIRouter, UploadFile, File, BackgroundTasks, Request, Form, HTTPException
+from fastapi import APIRouter, UploadFile, File, BackgroundTasks, Request, Form, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 
 from app.ml.video_inference_service import video_inference_service, ml_inference_service
@@ -848,3 +848,30 @@ async def start_path_inference(data: StartPathInferenceRequest, background_tasks
         logger.error(f"[API ERROR] POST /video/inference/path: {e}", exc_info=True)
         realtime_log_service.add_log("video", "CRASH", f"Start path inference failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to start path inference: {e}")
+
+
+@router.websocket("/ws/{session_id}")
+async def websocket_video_stream(websocket: WebSocket, session_id: str):
+    """Push paired frame JPEG + matching detections/stats/outlines atomically per frame."""
+    await websocket.accept()
+    sub_queue = video_inference_service.subscribe_ws(session_id)
+    if sub_queue is None:
+        await websocket.send_json({"error": "Session not found", "status": "error", "done": True})
+        await websocket.close()
+        return
+
+    try:
+        while True:
+            payload = await sub_queue.get()
+            if payload is None:
+                break
+            await websocket.send_json(payload)
+            st = payload.get("status")
+            if payload.get("done") or st in ("completed", "stopped", "error"):
+                break
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.debug(f"Video WebSocket closed for session {session_id}: {e}")
+    finally:
+        video_inference_service.unsubscribe_ws(session_id, sub_queue)
