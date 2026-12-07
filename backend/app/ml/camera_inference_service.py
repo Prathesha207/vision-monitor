@@ -20,7 +20,6 @@ Main functions:
 """
 
 import threading
-import time
 from typing import Any, Dict, Optional, Tuple
 
 from app.ml.ml_result_utils import (
@@ -32,21 +31,19 @@ from app.core.logger import setup_logger
 
 logger = setup_logger("camera-inference")
 
-_SESSION_IDLE_TIMEOUT_SEC = 300
-
 _sessions: Dict[str, Dict[str, Any]] = {}
 _expected_counts: Dict[str, int] = {}
 _sessions_lock = threading.Lock()
 
 
 def _release_session_entry(session_id: str, session: Dict[str, Any]) -> None:
-    if "expected_duck_count" in session:
+    if session.get("expected_duck_count") is not None:
         _expected_counts[session_id] = session["expected_duck_count"]
 
 
 def _get_or_create_session(
     session_id: str,
-    expected_duck_count: int,
+    expected_duck_count: Optional[int],
     original_filename: Optional[str],
     fps: float = 30.0,
 ) -> Dict[str, Any]:
@@ -93,28 +90,15 @@ def _get_or_create_session(
             "frames_processed": 0,
             "expected_duck_count": expected_duck_count,
             "original_filename": original_filename,
-            "last_active": time.time(),
         }
         _sessions[session_id] = session
         return session
 
 
-def cleanup_stale_sessions(max_idle_seconds: int = _SESSION_IDLE_TIMEOUT_SEC) -> None:
-    """Call this periodically (e.g. from a FastAPI startup background task
-    running every few minutes) -- without it, _sessions grows forever for
-    any camera client that disconnects without calling clear_session()."""
-    now = time.time()
-    stale = [sid for sid, s in _sessions.items()
-             if now - s.get("last_active", now) > max_idle_seconds]
-    for sid in stale:
-        logger.info(f"Evicting stale camera session {sid}")
-        clear_session(sid)
-
-
 def run_inference(
     frame,
     session_id: str,
-    expected_duck_count: int = 18,
+    expected_duck_count: Optional[int] = None,
     video_name: Optional[str] = None,
     fps: float = 30.0,
 ) -> Tuple[Dict[str, Any], Any]:
@@ -131,12 +115,11 @@ def run_inference(
         return {"session_id": session_id, "status": "error",
                 "reasons": [str(e)], "frames_processed": 0}, frame
 
-    session["last_active"] = time.time()
     ml_session: TrayCounterSession = session["ml_session"]
     session["frames_processed"] += 1
 
     try:
-        core, _, infer_s = ml_session.infer_frame(
+        core, _ = ml_session.infer_frame(
             frame, session["frames_processed"], draw=False
         )
     except Exception as e:
@@ -144,7 +127,9 @@ def run_inference(
         return {"session_id": session_id, "status": "error",
                 "reasons": [str(e)], "frames_processed": session["frames_processed"]}, frame
 
-    infer_fps = round(1.0 / infer_s, 1) if infer_s > 0 else 0.0
+    core.pop("_ws_changed_thumbs", None)
+    core.pop("_ws_new_id_events", None)
+    infer_fps = round(float(core.get("fps") or 0), 1)
 
     stats = {
         **core,
@@ -152,7 +137,6 @@ def run_inference(
         "original_filename": session.get("original_filename"),
         "frames_processed":  session["frames_processed"],
         "fps":               infer_fps,
-        "thumbnails":        [dict(t) for t in ml_session.thumbnails],
         "video_width":       frame.shape[1],
         "video_height":      frame.shape[0],
     }
@@ -175,7 +159,6 @@ def update_expected_ducks(session_id: str, count: int) -> None:
         if not session:
             return
         session["expected_duck_count"] = count
-        session["last_active"] = time.time()
         ml_session = session.get("ml_session")
         if ml_session is not None:
             ml_session.update_expected(count)

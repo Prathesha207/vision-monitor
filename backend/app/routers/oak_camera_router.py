@@ -557,6 +557,30 @@ def stop_inference():
         realtime_log_service.add_log("inference", "CRASH", f"Inference stop failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to stop inference: {e}")
 
+
+@router.post("/inference/pause")
+def pause_inference():
+    try:
+        return oak_camera_service.pause_inference()
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[API ERROR] POST /oak/inference/pause: {e}", exc_info=True)
+        realtime_log_service.add_log("inference", "CRASH", f"Inference pause failed: {e}", "error")
+        raise HTTPException(status_code=500, detail=f"Failed to pause inference: {e}")
+
+
+@router.post("/inference/resume")
+def resume_inference():
+    try:
+        return oak_camera_service.resume_inference()
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[API ERROR] POST /oak/inference/resume: {e}", exc_info=True)
+        realtime_log_service.add_log("inference", "CRASH", f"Inference resume failed: {e}", "error")
+        raise HTTPException(status_code=500, detail=f"Failed to resume inference: {e}")
+
 class ExpectedCountUpdate(BaseModel):
     count: int
 

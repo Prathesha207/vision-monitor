@@ -20,6 +20,8 @@ export function useInferenceLoop({
   setCameraIsStreaming,
   isRunning,
   setIsRunning,
+  isPaused = false,
+  setIsPaused,
   isStarting,
   setIsStarting,
   fps,
@@ -44,6 +46,8 @@ export function useInferenceLoop({
   setCameraIsStreaming?: (val: boolean) => void;
   isRunning: boolean;
   setIsRunning: (val: boolean) => void;
+  isPaused?: boolean;
+  setIsPaused?: (val: boolean) => void;
   isStarting: boolean;
   setIsStarting: (val: boolean) => void;
   fps: number;
@@ -131,6 +135,7 @@ export function useInferenceLoop({
             useInferenceStore.getState().setStats(data);
 
             if (data.status === 'error' || data.status === 'stopped' || data.done) {
+              setIsPaused?.(false);
               setIsRunning(false);
               if (data.status === 'error') {
                 const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Camera inference failed';
@@ -184,6 +189,10 @@ export function useInferenceLoop({
 
     const applyVideoTelemetry = (data: any): boolean => {
       if (!isMounted) return true;
+      if (data.status === 'paused') {
+        setIsPaused?.(true);
+        return false;
+      }
       useInferenceStore.getState().setStats(data);
 
       // Update frame + masks in the same synchronous handler so React batches
@@ -194,6 +203,7 @@ export function useInferenceLoop({
 
       if (data.status === 'error' || data.status === 'stopped') {
         wsReceivedTerminal = true;
+        setIsPaused?.(false);
         setIsRunning(false);
         if (data.status === 'error') {
           const errDetail = data.reasons?.join(', ') || data.error || data.message || 'Video inference failed';
@@ -204,6 +214,7 @@ export function useInferenceLoop({
       }
 
       if (data.status !== 'queued' && data.status !== 'idle') {
+        setIsPaused?.(false);
         setFps(data.fps || 0);
         setFramesProcessed(data.frames_processed || 0);
         setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.fps || 30)));
@@ -223,6 +234,7 @@ export function useInferenceLoop({
 
         if (data.status === 'completed' || data.done) {
           wsReceivedTerminal = true;
+          setIsPaused?.(false);
           setIsRunning(false);
           showToast('success', 'Video inference completed.');
           addLog('Video inference processing completed.', 'success');
@@ -319,32 +331,44 @@ export function useInferenceLoop({
     // vice versa) the instant a recording is loaded or cleared.
   }, [isRunning, videoSessionId, cameraRecordSessionId, sourceType]);
 
+  const pauseOrResumeActiveInference = async (shouldPause: boolean) => {
+    const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
+    const effectiveVideoSid = isCameraMode ? cameraRecordSessionId : videoSessionId;
+
+    if (shouldPause) {
+      setIsPaused?.(true);
+      showToast('info', 'Inference paused. Press Space or click Resume.');
+      addLog('Inference paused • Model evaluation temporarily suspended.', 'info');
+      if (effectiveVideoSid) {
+        try {
+          await fetch(`${getApiBaseUrl()}/video/pause/${effectiveVideoSid}`, { method: 'POST' });
+        } catch (e) { }
+      } else if (isCameraMode) {
+        try { await cameraService.pauseLiveInference(); } catch (e) { }
+      }
+    } else {
+      setIsPaused?.(false);
+      showToast('success', 'Inference resumed');
+      addLog('Inference resumed.', 'info');
+      if (effectiveVideoSid) {
+        try {
+          await fetch(`${getApiBaseUrl()}/video/resume/${effectiveVideoSid}`, { method: 'POST' });
+        } catch (e) { }
+      } else if (isCameraMode) {
+        try { await cameraService.resumeLiveInference(); } catch (e) { }
+      }
+    }
+  };
+
   const handleToggleRunning = async (startVideoInference: (customSessionId?: string) => Promise<void>) => {
     playWaterDropSound();
     const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
 
     if (isRunning) {
-      setIsRunning(false);
-      showToast('info', 'Inference paused. Click Resume or Start.');
-      addLog('Inference paused • Model evaluation temporarily suspended.', 'info');
-
-      if (isCameraMode && cameraRecordSessionId) {
-        // Stopping inference on a loaded recording — this is a video-service
-        // session, so stop it the same way uploaded-video does.
-        try {
-          await fetch(`${getApiBaseUrl()}/video/stop/${cameraRecordSessionId}`, { method: 'POST' });
-        } catch (e) { }
-      } else if (isCameraMode) {
-        try { await cameraService.stopLiveInference(); } catch (e) { }
-        try { await cameraService.stopStream(); } catch (e) { }
-        setCameraIsStreaming?.(false);
-      }
-      if (!isCameraMode && videoSessionId) {
-        try {
-          await fetch(`${getApiBaseUrl()}/video/stop/${videoSessionId}`, { method: 'POST' });
-        } catch (e) { }
-      }
+      await pauseOrResumeActiveInference(!isPaused);
+      return;
     } else {
+      setIsPaused?.(false);
       if (isCameraMode && cameraRecordSessionId) {
         // GPU-contention fix: a recording uses the video-inference GPU
         // claim, which is refused while the camera claim is held. Always
@@ -386,6 +410,7 @@ export function useInferenceLoop({
 
   const handleStopInference = async () => {
     playWaterDropSound();
+    setIsPaused?.(false);
     setIsRunning(false);
 
     const sids = Array.from(new Set([videoSessionId, cameraRecordSessionId].filter(Boolean))) as string[];
@@ -452,6 +477,7 @@ export function useInferenceLoop({
     playWaterDropSound();
 
     // Stop any in-flight polling / websocket loop immediately.
+    setIsPaused?.(false);
     setIsRunning(false);
     setIsStarting(false);
 
@@ -492,6 +518,12 @@ export function useInferenceLoop({
   };
 
   const handleResumeInference = (startVideoInference: (customSessionId?: string) => Promise<void>) => {
+    if (isRunning && isPaused) {
+      playWaterDropSound();
+      void pauseOrResumeActiveInference(false);
+      return;
+    }
+
     const isCameraMode = sourceType === 'oak-camera' || sourceType === 'webcam';
 
     if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {

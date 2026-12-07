@@ -88,6 +88,7 @@ export default function App() {
   const [isRunning, setIsRunning] = useState<boolean>(() => {
     return (initialSession as any)?.isRunning ?? false;
   });
+  const [isPaused, setIsPaused] = useState<boolean>(false);
   const [isStarting, setIsStarting] = useState<boolean>(false);
   const [fps, setFps] = useState<number>(() => {
     if (initialSession?.sourceType === 'oak-camera' || initialSession?.sourceType === 'webcam') return 0;
@@ -221,6 +222,7 @@ export default function App() {
       await new Promise((resolve) => setTimeout(resolve, 1500));
 
       camera.setCameraStartingState('ready');
+      setIsPaused(false);
       setIsRunning(true);
       showToast('success', 'Camera inference started successfully');
       addLog('Step 3/3: First live frame received (1080p). Starting inference • YOLOv8 active.', 'success');
@@ -237,6 +239,7 @@ export default function App() {
 
   const stopCameraPipeline = async () => {
     camera.setCameraStartingState('ready');
+    setIsPaused(false);
     setIsRunning(false);
     setDucks([]);
     try {
@@ -262,6 +265,8 @@ export default function App() {
     setCameraIsStreaming: camera.setIsStreaming,
     isRunning,
     setIsRunning,
+    isPaused,
+    setIsPaused,
     isStarting,
     setIsStarting,
     fps,
@@ -337,7 +342,8 @@ export default function App() {
             setDucks(incomingDucks);
           }
 
-          const backendIsRunning = data.status === 'processing' || data.status === 'warming' || data.status === 'queued';
+          const backendIsRunning = data.status === 'processing' || data.status === 'warming' || data.status === 'queued' || data.status === 'paused';
+          setIsPaused(data.status === 'paused');
           
           if (backendIsRunning) {
             if (!savedIsRunning) {
@@ -397,6 +403,7 @@ export default function App() {
     };
 
     // 2. Stop running stream/inference on previous source
+    setIsPaused(false);
     if (isCurrentCamera) {
       if (isRunning) { setIsRunning(false); cameraService.stopLiveInference().catch(() => { }); }
       if (camera.isStreaming) { cameraService.stopStream().catch(() => { }); camera.setIsStreaming(false); }
@@ -616,35 +623,29 @@ export default function App() {
 
   // Wrap toggle/stop/resume to pass startVideoInference
   const handleToggleRunning = async () => {
+    if (isStarting) return;
     if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {
       if (!video.videoSessionId && !video.customVideoUrl) {
         uploadTriggerRef.current?.();
         return;
       }
     }
-    if (sourceType === 'oak-camera' && video.cameraRecordSessionId) {
-      if (!isRunning) {
-        // GPU Contention Safety: release live camera claims before starting video inference on recording
-        await cameraService.stopLiveInference().catch(() => { });
-        await cameraService.stopStream().catch(() => { });
-        camera.setIsStreaming(false);
-      }
+    if (sourceType === 'oak-camera' && video.cameraRecordSessionId && !isRunning) {
+      // GPU Contention Safety: release live camera claims before starting video inference on recording
+      await cameraService.stopLiveInference().catch(() => { });
+      await cameraService.stopStream().catch(() => { });
+      camera.setIsStreaming(false);
     }
-    if ((sourceType === 'oak-camera' || sourceType === 'webcam') && !video.cameraRecordSessionId) {
-      if (isRunning) {
-        // Stop BOTH stream and inference
-        await handleStopInference();
-        return;
-      } else {
-        // Start BOTH stream and inference
-        playWaterDropSound();
-        await startCameraPipeline();
-        return;
-      }
+    if ((sourceType === 'oak-camera' || sourceType === 'webcam') && !video.cameraRecordSessionId && !isRunning) {
+      // Start BOTH stream and inference when starting from stopped
+      playWaterDropSound();
+      await startCameraPipeline();
+      return;
     }
     await inference.handleToggleRunning(video.startVideoInference);
   };
   const handleStopInference = async () => {
+    setIsPaused(false);
     camera.setCameraStartingState('ready');
     setSelectedDuckId(null);
     // Clear last frames so the canvas goes blank
@@ -687,6 +688,10 @@ export default function App() {
     clearSessionState();
   };
   const handleResumeInference = async () => {
+    if (isRunning && isPaused) {
+      inference.handleResumeInference(video.startVideoInference);
+      return;
+    }
     if (sourceType === 'uploaded-video' || sourceType === 'sample-pond') {
       if (!video.videoSessionId && !video.customVideoUrl) {
         uploadTriggerRef.current?.();
@@ -715,7 +720,11 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) return;
       if (e.code === 'Space') { e.preventDefault(); handleToggleRunningRef.current(); }
       else if (e.code === 'KeyI') {
         if (isCameraSourceRef.current) {
@@ -827,6 +836,7 @@ export default function App() {
           onSourceChange={(st) => { setSourceType(st); addLog(`Stream source switched to: ${st.toUpperCase()}`, 'info'); }}
           onRequestSwitchMode={handleRequestSwitchMode}
           isRunning={isRunning}
+          isPaused={isPaused}
           isStarting={isStarting}
           isRecording={recording.isRecording}
           isSavingRecording={recording.isSaving}

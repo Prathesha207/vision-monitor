@@ -116,6 +116,13 @@ runtime:
     min_views: 4                   # fits better by 0.159 at 3 s, 0.309 at 4 s (0 s: wrong pairing by 0.22). min_views = views
     look_only: true                # since the decision needed per toy (view_every_s 0.5 -> ~8 in 4 s). look_only false = also IDs
                                    # found with look + place. A new hand before delay_s cancels it. false = off (as before)
+    place_swap:                    # 1.4.4 (Farhan 20260929 f496: a hand moved most toys -> IDs by look only; the pirate-hat duck
+      use: true                    # (lying on its side) and the sunglasses duck got each other's IDs, and the look re-check
+      near: 0.15                   # still preferred the wrong pair). At the re-check: if the toy holding ID a lies within `near`
+      far: 2.0                     # toy sizes of ID b's place predicted by the tray's turn (= the hand did not move it, it IS b),
+      look_slack: 0.5              # and both toys lie >= `far` toy sizes from their own predicted places, and the swapped look
+                                   # costs at most look_slack more than keeping: swap a <-> b. Tested 19 videos: fires only on
+                                   # Farhan f616 (#3 <-> #6), all else identical. false = off (exactly as 1.4.3)
   place_anchor:                    # Fix 6 (2026-11-29, Farhan_2026 f496: the hand moved half the toys -> look only for all, two yellow
     use: false                     # ducks seen from other sides got each other's IDs; the right toy lay 5 px from its predicted place).
     max_toys: 0.35                 # Toys lying within max_toys toy sizes of an ID's place predicted by the tray's turn (mutual nearest,

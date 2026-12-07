@@ -396,8 +396,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       {(hasActiveVideo || hasCameraRecording || (isCameraSource && isCameraConnected && isStreaming)) && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-auto bg-black">
           <div className="relative shrink-0" style={fittedRect} onClick={handleCanvasClick}>
-            {/* BACKDROP: Cached or stopped frame rendered as a reliable persistent background */}
-            {effectiveBackdrop && (
+            {/* BACKDROP: Cached or stopped frame rendered until live WS frames arrive so there is never a black flash or double decode */}
+            {effectiveBackdrop && (!isRunning || streamError || !(isCameraSource ? lastCameraFrame : lastVideoFrame)) && (
               <img
                 src={effectiveBackdrop}
                 className="absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain"

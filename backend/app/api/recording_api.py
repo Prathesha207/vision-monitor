@@ -76,7 +76,7 @@ def stop_recording(data: StopRecordingRequest):
 
         # Register into ML inference service so frontend can review/run immediately
         ml_session_id = ml_inference_service.create_session(
-            expected_ducks=18,
+            expected_ducks=None,
             original_filename=filename,
         )
 

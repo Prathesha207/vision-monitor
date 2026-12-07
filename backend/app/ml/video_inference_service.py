@@ -19,9 +19,11 @@ Main exports:
 - `ml_inference_service` (backward compatibility alias)
 """
 
+from collections import deque
 import tempfile
 import asyncio
 import base64
+import json
 import os
 import queue
 import threading
@@ -56,9 +58,28 @@ class VideoInferenceService:
             if not session["stop_event"].is_set():
                 session["stop_event"].set()
 
+    def _build_initial_stats(
+        self,
+        session_id: str,
+        original_filename: Optional[str],
+        expected_ducks: Optional[int],
+        total_frames: int = 0,
+        status: str = "queued",
+    ) -> Dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "original_filename": original_filename,
+            "status": status,
+            "frames_processed": 0,
+            "total_frames": total_frames,
+            "progress": 0.0,
+            "fps": 0.0,
+            "expected_duck_count": expected_ducks,
+        }
+
     def create_session(
         self,
-        expected_ducks: int = 18,
+        expected_ducks: Optional[int] = None,
         original_filename: Optional[str] = None,
         session_id: Optional[str] = None,
         stop_existing: bool = True,
@@ -68,6 +89,8 @@ class VideoInferenceService:
             self.stop_all_sessions()
 
         session_id = session_id or str(uuid.uuid4())
+        resume_event = asyncio.Event()
+        resume_event.set()
         self.sessions[session_id] = {
             "status": "queued",
             "queue": asyncio.Queue(maxsize=2),
@@ -75,33 +98,9 @@ class VideoInferenceService:
             "expected_ducks": expected_ducks,
             "original_filename": original_filename,
             "temp_files_to_cleanup": [],
-            "stats": {
-                "session_id": session_id,
-                "original_filename": original_filename,
-                "status": "queued",
-                "frames_processed": 0,
-                "total_frames": 0,
-                "progress": 0.0,
-                "fps": 0.0,
-                "ml_fps": 0.0,
-                "overall_fps": 0.0,
-                "detected_duck_count": 0,
-                "expected_duck_count": expected_ducks,
-                "other_count": 0,
-                "detected_other_toy_count": 0,  # kept as an alias for older frontend code
-                "anchor_locked": False,
-                "hand_detected": False,
-                "missing_ids": [],
-                "added_ids": [],
-                "excess_ids": [],
-                "excess_count": 0,
-                "other_ids": [],
-                "reasons": [],
-                "thumbnails": [],   # accumulates across the whole session (one-shot events)
-                "id_events": [],
-                "detections": []
-            },
+            "stats": self._build_initial_stats(session_id, original_filename, expected_ducks),
             "stop_event": asyncio.Event(),
+            "resume_event": resume_event,
             "run_seq": 0,
             "temp_file": None
         }
@@ -149,6 +148,8 @@ class VideoInferenceService:
         session = self.sessions.get(session_id)
         if session:
             session["stop_event"].set()
+            if "resume_event" in session:
+                session["resume_event"].set()
             session["status"] = "stopped"
             session["stats"]["status"] = "stopped"
             last_bytes = session.get("last_frame_bytes")
@@ -196,9 +197,46 @@ class VideoInferenceService:
             pass
         session["queue"] = asyncio.Queue(maxsize=2)
         session["stop_event"] = asyncio.Event()
+        resume_event = asyncio.Event()
+        resume_event.set()
+        session["resume_event"] = resume_event
         session["status"] = "processing"
         self._reset_session_stats(session_id)
         return session["run_seq"]
+
+    def pause_session(self, session_id: str) -> bool:
+        session = self.sessions.get(session_id)
+        if not session or not session.get("is_task_active", False):
+            return False
+        resume_event = session.get("resume_event")
+        if resume_event is not None:
+            resume_event.clear()
+        session["status"] = "paused"
+        session["stats"]["status"] = "paused"
+        snap = dict(session.get("stats") or {})
+        last_b = session.get("last_frame_bytes")
+        if last_b:
+            snap["frame"] = "data:image/jpeg;base64," + base64.b64encode(last_b).decode("ascii")
+        self._push_ws_payload(session_id, snap)
+        logger.info(f"Paused video inference session {session_id}")
+        return True
+
+    def resume_session(self, session_id: str) -> bool:
+        session = self.sessions.get(session_id)
+        if not session or not session.get("is_task_active", False):
+            return False
+        session["status"] = "processing"
+        session["stats"]["status"] = "processing"
+        resume_event = session.get("resume_event")
+        if resume_event is not None:
+            resume_event.set()
+        snap = dict(session.get("stats") or {})
+        last_b = session.get("last_frame_bytes")
+        if last_b:
+            snap["frame"] = "data:image/jpeg;base64," + base64.b64encode(last_b).decode("ascii")
+        self._push_ws_payload(session_id, snap)
+        logger.info(f"Resumed video inference session {session_id}")
+        return True
 
     def _is_current_run(self, session_id: str, run_seq: int) -> bool:
         session = self.sessions.get(session_id)
@@ -223,29 +261,20 @@ class VideoInferenceService:
         session = self.sessions.get(session_id)
         if not session:
             return
-        expected = session.get("expected_ducks", session["stats"].get("expected_duck_count", 18))
-        session["stats"].update({
-            "status": "processing",
-            "frames_processed": 0,
-            "total_frames": session["stats"].get("total_frames", 0),
-            "progress": 0.0,
-            "fps": 0.0,
-            "detected_duck_count": 0,
-            "expected_duck_count": expected,
-            "other_count": 0,
-            "detected_other_toy_count": 0,
-            "anchor_locked": False,
-            "hand_detected": False,
-            "missing_ids": [],
-            "added_ids": [],
-            "excess_ids": [],
-            "excess_count": 0,
-            "other_ids": [],
-            "reasons": [],
-            "thumbnails": [],
-            "id_events": [],
-            "detections": [],
-        })
+        expected = session.get("expected_ducks", session["stats"].get("expected_duck_count"))
+        prev_stats = session["stats"]
+        fresh_stats = self._build_initial_stats(
+            session_id=session_id,
+            original_filename=session.get("original_filename"),
+            expected_ducks=expected,
+            total_frames=prev_stats.get("total_frames", 0),
+            status="processing",
+        )
+        if "video_width" in prev_stats:
+            fresh_stats["video_width"] = prev_stats["video_width"]
+        if "video_height" in prev_stats:
+            fresh_stats["video_height"] = prev_stats["video_height"]
+        session["stats"] = fresh_stats
 
     async def process_video_task(self, session_id: str, temp_file_path: str,
                                  original_filename: Optional[str] = None,
@@ -334,7 +363,7 @@ class VideoInferenceService:
                         raise ValueError(f"Could not open video file: {temp_file_path}")
 
                 raw_fps = cap.get(cv2.CAP_PROP_FPS)
-                video_fps = raw_fps if (raw_fps and 10.0 <= raw_fps <= 120.0) else 30.0
+                video_fps = raw_fps if (raw_fps and raw_fps > 0) else 30.0
 
                 ml_session = TrayCounterSession(
                     session_id=session_id,
@@ -372,9 +401,9 @@ class VideoInferenceService:
                 session["stats"]["output_file"] = output_path
 
                 frame_idx = 0
-                ml_frames_counted = 0
-                ml_total_time_s = 0.0
                 start_time = time.perf_counter()
+                frame_times = deque(maxlen=30)
+                last_frame_done = start_time
                 pending = None
                 per_frame_timeout_s = 20.0
 
@@ -447,7 +476,7 @@ class VideoInferenceService:
                                 continue
                             if out_writer is not None and drawn_f is not None:
                                 out_writer.write(drawn_f)
-                            ok_jpg, buf = cv2.imencode(".jpg", raw_f, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                            ok_jpg, buf = cv2.imencode(".jpg", raw_f, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                             if ok_jpg:
                                 frame_bytes = buf.tobytes()
                                 session["last_frame_bytes"] = frame_bytes
@@ -460,7 +489,7 @@ class VideoInferenceService:
                                 ws_msg = None
                                 if stats_snap is not None and session.get("ws_subscribers"):
                                     frame_b64 = "data:image/jpeg;base64," + base64.b64encode(frame_bytes).decode("ascii")
-                                    ws_msg = {**stats_snap, "frame": frame_b64}
+                                    ws_msg = json.dumps({**stats_snap, "frame": frame_b64}, separators=(",", ":"))
                                 if not loop.is_closed():
                                     loop.call_soon_threadsafe(_push_stream_frame, frame_bytes, ws_msg)
                         except Exception as io_err:
@@ -470,6 +499,25 @@ class VideoInferenceService:
                 writer_thread.start()
 
                 while not session["stop_event"].is_set() and self._is_current_run(session_id, run_seq):
+                    resume_event = session.get("resume_event")
+                    if resume_event is not None and not resume_event.is_set():
+                        session["status"] = "paused"
+                        session["stats"]["status"] = "paused"
+                        paused_at = time.perf_counter()
+                        while (
+                            not resume_event.is_set()
+                            and not session["stop_event"].is_set()
+                            and self._is_current_run(session_id, run_seq)
+                        ):
+                            await asyncio.sleep(0.05)
+                        paused_dur = time.perf_counter() - paused_at
+                        start_time += paused_dur
+                        last_frame_done += paused_dur
+                        if session["stop_event"].is_set() or not self._is_current_run(session_id, run_seq):
+                            break
+                        session["status"] = "processing"
+                        session["stats"]["status"] = "processing"
+
                     ret, frame = await loop.run_in_executor(self._io_executor, read_queue.get)
                     # A Stop -> Start may replace this task while OpenCV was
                     # decoding. Never publish even one old frame/stat update
@@ -494,8 +542,7 @@ class VideoInferenceService:
 
                     if frame_idx % 50 == 0:
                         logger.info(
-                            f"Session {session_id}: heartbeat -- frame {frame_idx}/{total_frames} "
-                            f"({round(time.perf_counter() - start_time, 1)}s elapsed)"
+                            f"Session {session_id}: heartbeat -- frame {frame_idx}/{total_frames}"
                         )
 
                     # Run heavy ML inference (+ optional overlay draw for MP4) in background thread.
@@ -506,13 +553,10 @@ class VideoInferenceService:
                         pending = loop.run_in_executor(
                             self._ml_executor, ml_session.infer_frame, frame, frame_idx, out_writer is not None
                         )
-                        core, drawn_out, ml_frame_s = await asyncio.wait_for(
+                        core, drawn_out = await asyncio.wait_for(
                             pending,
                             timeout=per_frame_timeout_s,
                         )
-                        if ml_frame_s > 0:
-                            ml_frames_counted += 1
-                            ml_total_time_s += ml_frame_s
                         if drawn_out is not None:
                             annotated_frame = drawn_out
                         if not self._is_current_run(session_id, run_seq):
@@ -529,8 +573,12 @@ class VideoInferenceService:
                     if not self._is_current_run(session_id, run_seq):
                         break
 
-                    elapsed = time.perf_counter() - start_time
-                    fps = frame_idx / elapsed if elapsed > 0 else 0
+                    now_t = time.perf_counter()
+                    frame_times.append(max(1e-6, now_t - last_frame_done))
+                    last_frame_done = now_t
+                    tray_fps = float(core.get("fps") or 0.0)
+                    rolling_fps = len(frame_times) / sum(frame_times) if frame_times else 0.0
+                    fps = tray_fps if tray_fps > 0 else rolling_fps
                     if total_frames > 0 and frame_idx < total_frames:
                         progress = min(99.0, round((frame_idx / total_frames) * 100, 1))
                     elif total_frames > 0 and frame_idx >= total_frames:
@@ -538,22 +586,27 @@ class VideoInferenceService:
                     else:
                         progress = 0.0
 
-                    ml_fps = round(ml_frames_counted / ml_total_time_s, 1) if ml_total_time_s > 0 else 0.0
+                    changed_thumbs = core.pop("_ws_changed_thumbs", None)
+                    new_id_events = core.pop("_ws_new_id_events", None)
 
-                    thumbs_copy = [dict(t) for t in ml_session.thumbnails]
                     stats_snapshot = {
                         **core,
                         "frames_processed": frame_idx,
                         "progress":         round(progress, 1),
                         "fps":              round(fps, 1),
-                        "ml_fps":           ml_fps,
-                        "overall_fps":      round(fps, 1),
-                        "thumbnails":       thumbs_copy,
                         "video_width":      width,
                         "video_height":     height,
                     }
                     session["stats"].update(stats_snapshot)
-                    ws_snapshot = dict(stats_snapshot)
+
+                    if session.pop("_force_full_ws_sync", False):
+                        ws_snapshot = dict(stats_snapshot)
+                    else:
+                        ws_snapshot = dict(stats_snapshot)
+                        if changed_thumbs is not None:
+                            ws_snapshot["thumbnails"] = changed_thumbs
+                        if new_id_events is not None:
+                            ws_snapshot["id_events"] = new_id_events
 
                     # Enqueue frame + matching stats snapshot together so WS emits 0-lag frame-locked telemetry
                     try:
@@ -588,14 +641,10 @@ class VideoInferenceService:
                         session["stats"]["total_frames"] = frame_idx
                         session["stats"]["frames_processed"] = frame_idx
 
-                # Finalize full-run (non-rolling) overall application FPS and ML FPS
+                # Finalize full-run (non-rolling) application FPS
                 final_elapsed = time.perf_counter() - start_time
                 if frame_idx > 0 and final_elapsed > 0:
-                    final_overall_fps = round(frame_idx / final_elapsed, 1)
-                    session["stats"]["fps"] = final_overall_fps
-                    session["stats"]["overall_fps"] = final_overall_fps
-                if ml_frames_counted > 0 and ml_total_time_s > 0:
-                    session["stats"]["ml_fps"] = round(ml_frames_counted / ml_total_time_s, 1)
+                    session["stats"]["fps"] = round(frame_idx / final_elapsed, 1)
 
                 # Persist the final frame on disk so get_last_frame can serve it even across reloads
                 last_bytes = session.get("last_frame_bytes")
@@ -610,7 +659,6 @@ class VideoInferenceService:
                 # was being set on session_cfg but nothing ever wrote to it.
                 # Write the final session summary here instead.
                 try:
-                    import json
                     with open(results_json_path, "w") as f:
                         json.dump(session["stats"], f, indent=2, default=str)
                 except Exception as e:
@@ -677,65 +725,8 @@ class VideoInferenceService:
                         await self._cleanup_session(session_id)
                     logger.info(f"Finished inference for session {session_id} with status {session['status']}")
 
-        # ── End of async with self._gpu_lock ──
-        # Offload archiving to background I/O executor OUTSIDE of _gpu_lock,
-        # and ONLY when inference genuinely finished/completed (never stall a restart on stop/pause).
         if session.get("status") == "completed":
-            self._archive_completed_session(
-                session_id=session_id,
-                session_dir=session_dir,
-                output_path=output_path,
-                video_filename=video_filename,
-                results_json_path=results_json_path,
-            )
-
-    def _archive_completed_session(
-        self,
-        session_id: str,
-        session_dir: str,
-        output_path: str,
-        video_filename: str,
-        results_json_path: str,
-    ):
-        """Asynchronously archives final video and artifacts in the background
-        without blocking the GPU lock or delaying new inference runs."""
-        def _do_archive():
-            try:
-                import shutil
-                from app.core.app_paths import get_ml_output_dir
-
-                archive_dir = os.path.join(str(get_ml_output_dir()), session_id)
-                os.makedirs(archive_dir, exist_ok=True)
-
-                if os.path.abspath(session_dir) != os.path.abspath(archive_dir):
-                    if output_path and os.path.exists(output_path):
-                        dest_video = os.path.join(archive_dir, video_filename)
-                        shutil.copy2(output_path, dest_video)
-                        session = self.sessions.get(session_id)
-                        if session and "stats" in session:
-                            session["stats"]["output_file"] = dest_video
-                        logger.info(f"[ARCHIVE] Saved annotated video copy to Desktop: {dest_video}")
-
-                    if results_json_path and os.path.exists(results_json_path):
-                        shutil.copy2(results_json_path, archive_dir)
-
-                    last_frame_file = os.path.join(session_dir, "last_frame.jpg")
-                    if os.path.exists(last_frame_file):
-                        shutil.copy2(last_frame_file, archive_dir)
-                else:
-                    session = self.sessions.get(session_id)
-                    if session and "stats" in session:
-                        session["stats"]["output_file"] = output_path
-                    logger.info(f"[ARCHIVE] Video and artifacts saved directly on Desktop: {session_dir}")
-
-                session = self.sessions.get(session_id)
-                if session and "stats" in session:
-                    session["stats"]["archived_results_dir"] = archive_dir
-                logger.info(f"[ARCHIVE] Successfully finalized inference results in: {archive_dir}")
-            except Exception as arch_err:
-                logger.warning(f"[ARCHIVE] Could not finalize inference results to Desktop: {arch_err}")
-
-        self._io_executor.submit(_do_archive)
+            session["stats"]["output_file"] = output_path
 
     def subscribe_ws(self, session_id: str) -> Optional[asyncio.Queue]:
         session = self.sessions.get(session_id)
@@ -766,7 +757,7 @@ class VideoInferenceService:
         if subscribers is not None:
             subscribers.discard(q)
 
-    def _push_ws_payload(self, session_id: str, payload: Optional[Dict[str, Any]]):
+    def _push_ws_payload(self, session_id: str, payload: Optional[Any]):
         session = self.sessions.get(session_id)
         if not session:
             return
@@ -775,6 +766,7 @@ class VideoInferenceService:
                 if sub_q.full():
                     try:
                         sub_q.get_nowait()
+                        session["_force_full_ws_sync"] = True
                     except (asyncio.QueueEmpty, ValueError):
                         pass
                 sub_q.put_nowait(payload)

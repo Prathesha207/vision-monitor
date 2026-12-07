@@ -1,6 +1,6 @@
 import React from 'react';
 import { StreamSourceType } from '../types';
-import { Video, Camera, Play, Square, Loader2, Disc, Trash2 } from 'lucide-react';
+import { Video, Camera, Play, Pause, Square, Loader2, Disc, Trash2 } from 'lucide-react';
 import { playWaterDropSound } from '../utils/audio';
 import { NumberStepper } from './ui/NumberStepper';
 import { useInferenceStore } from '../store/inferenceStore';
@@ -26,6 +26,7 @@ interface SourceSelectorProps {
   onClearCustomVideo?: () => void;
 
   isRunning?: boolean;
+  isPaused?: boolean;
   isStarting?: boolean;
   isRecording?: boolean;
   isSavingRecording?: boolean;
@@ -56,6 +57,7 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
   hasActiveVideo = false,
   onClearCustomVideo,
   isRunning = false,
+  isPaused = false,
   isStarting = false,
   isRecording = false,
   isSavingRecording = false,
@@ -172,8 +174,36 @@ export const SourceSelector: React.FC<SourceSelectorProps> = ({
                   <span>STARTING...</span>
                 </button>
               ) : isRunning ? (
-                /* When Running: provide ONLY STOP INFERENCE button */
+                /* When Running (or Paused): provide Pause/Resume and Stop Inference */
                 <div className="flex items-center gap-1 sm:gap-2">
+                  <button
+                    onClick={() => {
+                      if (isPaused) {
+                        if (onResumeInference) onResumeInference();
+                        else if (onToggleRunning) onToggleRunning();
+                      } else if (onToggleRunning) {
+                        onToggleRunning();
+                      }
+                    }}
+                    title={isPaused ? "Resume AI inference (Space)" : "Pause AI inference (Space)"}
+                    className={`h-8 sm:h-9 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 rounded-xl text-white font-bold text-[11px] sm:text-xs shadow-xs active:scale-95 cursor-pointer transition-all ${
+                      isPaused
+                        ? "bg-emerald-600 hover:bg-emerald-500"
+                        : "bg-amber-600 hover:bg-amber-500"
+                    }`}
+                  >
+                    {isPaused ? (
+                      <>
+                        <Play className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
+                        <span>RESUME</span>
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
+                        <span>PAUSE</span>
+                      </>
+                    )}
+                  </button>
                   <button
                     onClick={() => {
                       playWaterDropSound();

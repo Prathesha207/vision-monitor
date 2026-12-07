@@ -111,6 +111,7 @@ class OakCameraService:
         self._inference_thread: threading.Thread | None = None
         self._inference_watchdog_thread: threading.Thread | None = None
         self._inference_stop = threading.Event()
+        self._inference_paused = threading.Event()
         self._inference_result_queue: asyncio.Queue | None = None
         self._inference_loop: asyncio.AbstractEventLoop | None = None
         self._inference_session_id: str | None = None
@@ -1466,6 +1467,14 @@ class OakCameraService:
 
         try:
             while not self._inference_stop.is_set():
+                if self._inference_paused.is_set():
+                    while self._inference_paused.is_set() and not self._inference_stop.is_set():
+                        time.sleep(0.05)
+                    fps_window_start = time.time()
+                    fps_counter = 0
+                    last_seen_seq = self._latest_bgr_seq
+                    if self._inference_stop.is_set():
+                        break
 
                 # ── Frame acquisition ──────────────────────────────────────────
                 if self._inference_offline:
@@ -1909,6 +1918,7 @@ class OakCameraService:
                 self._start_capture_threads()
 
         self._inference_stop.clear()
+        self._inference_paused.clear()
         self._inference_thread = threading.Thread(
             target=self._inference_worker,
             args=(session_id,),
@@ -1934,10 +1944,25 @@ class OakCameraService:
             "total_videos": self._total_videos if offline else 1,
         }
 
+    def pause_inference(self) -> dict:
+        if not (self._inference_thread and self._inference_thread.is_alive()):
+            return {"status": "not_running"}
+        self._inference_paused.set()
+        logger.info("[INFERENCE] Paused")
+        return {"status": "paused"}
+
+    def resume_inference(self) -> dict:
+        if not (self._inference_thread and self._inference_thread.is_alive()):
+            return {"status": "not_running"}
+        self._inference_paused.clear()
+        logger.info("[INFERENCE] Resumed")
+        return {"status": "resumed"}
+
     def stop_inference(self) -> dict:
         from app.ml.camera_inference_service import clear_session
 
         logger.info("[INFERENCE] Stopping...")
+        self._inference_paused.clear()
         self._inference_stop.set()
         
         # Stop offline feed thread immediately so it stops queueing frames

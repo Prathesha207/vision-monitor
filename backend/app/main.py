@@ -154,7 +154,9 @@ def _preload_model_background():
                             torch.backends.cuda.matmul.allow_tf32 = True
                         if hasattr(torch.backends, "cudnn"):
                             torch.backends.cudnn.allow_tf32 = True
-                            torch.backends.cudnn.benchmark = True
+                            # Keep cudnn.benchmark disabled: TrayCounter runs varying crop/batch
+                            # counts across frames, and benchmark=True causes ~50s autotuning stalls.
+                            torch.backends.cudnn.benchmark = False
                         if hasattr(torch, "set_float32_matmul_precision"):
                             torch.set_float32_matmul_precision("high")
                 except Exception:
@@ -182,7 +184,11 @@ async def lifespan(app_instance):
     thread = threading.Thread(target=_preload_model_background, daemon=True, name="model-preload")
     thread.start()
     yield
-    # Shutdown: nothing special needed — daemon thread exits with the process
+    try:
+        from app.ml.ml_result_utils import unload_shared_tray_counter
+        unload_shared_tray_counter()
+    except Exception as unload_err:
+        logger.warning(f"[SHUTDOWN] TrayCounter unload failed: {unload_err}")
 
 
 app = FastAPI(

@@ -102,7 +102,7 @@ def _save_session_meta(
 async def upload_video(
     file: Optional[UploadFile] = File(None),
     file_path: Optional[str] = Form(None),
-    expected_ducks: int = Form(18),
+    expected_ducks: Optional[int] = Form(None),
     is_camera_recording: bool = Form(False),
     fps: Optional[int] = Form(None),
 ):
@@ -350,7 +350,7 @@ async def _ensure_session_exists(session_id: str):
 
     video_file = None
     orig_fn = "video.mp4"
-    expected_ducks = 18
+    expected_ducks = None
     browser_video_path = None
 
     # 1. Check session_meta.json in session_dir
@@ -595,6 +595,40 @@ async def stop_video(session_id: str):
         realtime_log_service.add_log("video", "CRASH", f"Stop video inference failed: {e}", "error")
         raise HTTPException(status_code=500, detail=f"Failed to stop video inference: {e}")
 
+
+@router.post("/pause/{session_id}")
+async def pause_video_inference(session_id: str):
+    try:
+        session = await _ensure_session_exists(session_id)
+        if not session:
+            return JSONResponse(status_code=404, content={"message": "Session not found."})
+        if not ml_inference_service.pause_session(session_id):
+            return JSONResponse(status_code=409, content={"message": "Video inference is not currently active."})
+        return {"status": "paused", "session_id": session_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[API ERROR] POST /video/pause/{session_id}: {e}", exc_info=True)
+        realtime_log_service.add_log("video", "CRASH", f"Pause video inference failed: {e}", "error")
+        raise HTTPException(status_code=500, detail=f"Failed to pause video inference: {e}")
+
+
+@router.post("/resume/{session_id}")
+async def resume_video_inference(session_id: str):
+    try:
+        session = await _ensure_session_exists(session_id)
+        if not session:
+            return JSONResponse(status_code=404, content={"message": "Session not found."})
+        if not ml_inference_service.resume_session(session_id):
+            return JSONResponse(status_code=409, content={"message": "Video inference is not currently active."})
+        return {"status": "resumed", "session_id": session_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[API ERROR] POST /video/resume/{session_id}: {e}", exc_info=True)
+        realtime_log_service.add_log("video", "CRASH", f"Resume video inference failed: {e}", "error")
+        raise HTTPException(status_code=500, detail=f"Failed to resume video inference: {e}")
+
 async def _clear_or_reset_video_session(session_id: str, status_label: str):
     session = await _ensure_session_exists(session_id)
     if session:
@@ -739,7 +773,7 @@ async def update_expected(session_id: str, payload: ExpectedCountUpdate):
 
 class StartPathInferenceRequest(BaseModel):
     video_path: str
-    expected_ducks: int = 18
+    expected_ducks: Optional[int] = None
 
 @router.post("/inference/path")
 async def start_path_inference(data: StartPathInferenceRequest):
@@ -808,10 +842,15 @@ async def websocket_video_stream(websocket: WebSocket, session_id: str):
             payload = await sub_queue.get()
             if payload is None:
                 break
-            await websocket.send_json(payload)
-            st = payload.get("status")
-            if payload.get("done") or st in ("completed", "stopped", "error"):
-                break
+            if isinstance(payload, str):
+                await websocket.send_text(payload)
+                if '"done":true' in payload or '"status":"completed"' in payload or '"status":"stopped"' in payload or '"status":"error"' in payload:
+                    break
+            else:
+                await websocket.send_json(payload)
+                st = payload.get("status")
+                if payload.get("done") or st in ("completed", "stopped", "error"):
+                    break
     except WebSocketDisconnect:
         pass
     except Exception as e:

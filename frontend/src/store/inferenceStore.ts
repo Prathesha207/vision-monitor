@@ -131,11 +131,30 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
         mergedThumbnails = Array.from(byId.values());
       }
     }
+    let mergedIdEvents = state.stats.id_events || [];
+    if (Array.isArray(newStats.id_events) && newStats.id_events.length > 0) {
+      const seen = new Set(
+        mergedIdEvents.map((ev: any) => `${ev?.frame_index}_${ev?.type}_${(ev?.ids || []).join(',')}`)
+      );
+      const additions: any[] = [];
+      newStats.id_events.forEach((ev: any) => {
+        if (!ev || !ev.type) return;
+        const sig = `${ev.frame_index}_${ev.type}_${(ev.ids || []).join(',')}`;
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          additions.push(ev);
+        }
+      });
+      if (additions.length > 0) {
+        mergedIdEvents = [...mergedIdEvents, ...additions].slice(-100);
+      }
+    }
     return {
       stats: {
         ...state.stats,
         ...newStats,
         thumbnails: mergedThumbnails,
+        id_events: mergedIdEvents,
       },
     };
   }),
