@@ -2053,6 +2053,12 @@ class OakCameraService:
 
     # ==================== Recording ====================
 
+    def _resolve_recording_path(self, override: str | None = None) -> str:
+        if override and override.strip():
+            return override.strip()
+        from app.core.app_paths import get_recordings_dir
+        return str(get_recordings_dir())
+
     def _resolve_recording_format(self, override: str | None = None) -> str:
         if override and override.strip():
             return override.strip().upper()
