@@ -30,25 +30,30 @@ def _file_hash(path: str) -> str:
 @router.get("/ml-module-info")
 def ml_module_info():
     """
-    Reports exactly which traycount module this running process has
-    loaded: its file path, whether that path is an installed wheel
-    (site-packages) or a loose .py file, the installed wheel version if
-    applicable, a content hash, and last-modified time.
+    Reports exactly which traycount.pipeline module this running process has
+    loaded: its file path, active .whl path from app/ml/whl, installed wheel
+    version if applicable, a content hash, and last-modified time.
     """
     info = {"import_succeeded": False}
     try:
-        import traycount
-        file_path = getattr(traycount, "__file__", None)
+        from app.ml.tray_engine import ACTIVE_TRAYCOUNT_WHL
+        from traycount import pipeline as tc_pipeline
+
+        file_path = getattr(tc_pipeline, "__file__", None)
         info.update({
-            "module_name": "traycount",
+            "module_name": "traycount.pipeline",
             "import_succeeded": True,
+            "active_whl_path": ACTIVE_TRAYCOUNT_WHL,
             "file_path": file_path,
+            "loaded_directly_from_whl": bool(
+                file_path and ".whl" in file_path.lower()
+            ),
             "is_installed_wheel": bool(
                 file_path and ("site-packages" in file_path or "dist-packages" in file_path)
             ),
             "last_modified": os.path.getmtime(file_path) if file_path and os.path.exists(file_path) else None,
             "sha256_short": _file_hash(file_path) if file_path else None,
-            "version": getattr(traycount, "__version__", None),
+            "version": getattr(sys.modules.get("traycount"), "__version__", None),
         })
         try:
             info["installed_wheel_version"] = md.version("traycount")

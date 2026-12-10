@@ -56,6 +56,65 @@ def _get_registry_path() -> str:
     os.makedirs(base_output_dir, exist_ok=True)
     return os.path.join(base_output_dir, "sessions_registry.json")
 
+
+def _build_session_dir(video_name: Optional[str], session_id: str) -> str:
+    try:
+        from app.core.app_paths import build_inference_session_dir
+        return str(build_inference_session_dir(video_name, session_id))
+    except Exception:
+        d = os.path.join(_get_base_output_dir(), session_id)
+        os.makedirs(d, exist_ok=True)
+        return d
+
+
+def _resolve_session_dir(session_id: str) -> str:
+    sess = ml_inference_service.sessions.get(session_id)
+    if sess and sess.get("session_dir") and os.path.isdir(sess["session_dir"]):
+        return sess["session_dir"]
+
+    try:
+        reg_file = _get_registry_path()
+        if os.path.exists(reg_file):
+            with open(reg_file, "r") as rf:
+                reg = json.load(rf)
+            reg_dir = (reg.get(session_id) or {}).get("session_dir")
+            if reg_dir and os.path.isdir(reg_dir):
+                return reg_dir
+    except Exception:
+        pass
+
+    try:
+        from app.core.app_paths import get_desktop_dir, get_inference_results_base_dir
+        bases = (
+            get_inference_results_base_dir(),
+            get_desktop_dir() / "duck_inference_results",
+            get_desktop_dir() / "inference_results",
+        )
+        for archive_base in bases:
+            if not archive_base.exists():
+                continue
+            for date_folder in sorted(archive_base.iterdir(), reverse=True):
+                if not date_folder.is_dir():
+                    continue
+                direct = date_folder / session_id
+                if direct.is_dir():
+                    return str(direct)
+                for cand in date_folder.iterdir():
+                    if not cand.is_dir():
+                        continue
+                    meta_p = cand / "session_meta.json"
+                    if meta_p.is_file():
+                        try:
+                            with open(meta_p, "r") as mf:
+                                if json.load(mf).get("session_id") == session_id:
+                                    return str(cand)
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+    return os.path.join(_get_base_output_dir(), session_id)
+
 def _save_session_meta(
     session_id: str,
     session_dir: str,
@@ -132,9 +191,10 @@ async def upload_video(
 
         session_id = ml_inference_service.create_session(expected_ducks, original_filename=video_name)
 
-        # Save uploaded video directly into its dedicated session folder under guaranteed writable output directory
-        session_dir = os.path.join(_get_base_output_dir(), session_id)
-        os.makedirs(session_dir, exist_ok=True)
+        # Save uploaded video into neat <base>/<YYYY-MM-DD>/<video_name>_<HH-MM-SS>/
+        session_dir = _build_session_dir(video_name, session_id)
+        if session_id in ml_inference_service.sessions:
+            ml_inference_service.sessions[session_id]["session_dir"] = session_dir
         
         ext = os.path.splitext(video_name)[1] or ".mp4"
         is_direct_local = bool(file_path and os.path.exists(file_path) and os.path.isfile(file_path) and not is_camera_rec)
@@ -331,22 +391,7 @@ async def _ensure_session_exists(session_id: str):
         if v_path and os.path.exists(v_path):
             return session
 
-    base_output_dir = _get_base_output_dir()
-    session_dir = os.path.join(base_output_dir, session_id)
-    if not os.path.isdir(session_dir):
-        try:
-            from app.core.app_paths import get_desktop_dir, get_inference_results_base_dir
-            for archive_base in (get_inference_results_base_dir(), get_desktop_dir() / "inference_results"):
-                if archive_base.exists():
-                    for date_folder in sorted(archive_base.iterdir(), reverse=True):
-                        cand = date_folder / session_id
-                        if cand.is_dir():
-                            session_dir = str(cand)
-                            break
-                if os.path.isdir(session_dir):
-                    break
-        except Exception:
-            pass
+    session_dir = _resolve_session_dir(session_id)
 
     video_file = None
     orig_fn = "video.mp4"
@@ -418,7 +463,7 @@ async def _ensure_session_exists(session_id: str):
     if not video_file or not os.path.exists(video_file):
         try:
             from app.core.app_paths import get_recordings_dir, get_desktop_dir
-            for rec_base in (get_recordings_dir(), get_desktop_dir() / "recordings"):
+            for rec_base in (get_recordings_dir(), get_desktop_dir() / "duck_recordings", get_desktop_dir() / "recordings"):
                 if rec_base.exists():
                     for date_folder in sorted(rec_base.iterdir(), reverse=True):
                         if date_folder.is_dir():
@@ -711,22 +756,11 @@ async def get_last_frame(session_id: str):
                         p = session.get(k)
                         if p and os.path.exists(p):
                             potential_videos.append(p)
+                session_dir = _resolve_session_dir(session_id)
                 if os.path.exists(session_dir):
                     for f in os.listdir(session_dir):
                         if f.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".webm")):
                             potential_videos.append(os.path.join(session_dir, f))
-                try:
-                    from app.core.app_paths import get_desktop_dir, get_inference_results_base_dir
-                    for archive_base in (str(get_inference_results_base_dir()), os.path.join(str(get_desktop_dir()), "inference_results")):
-                        if os.path.exists(archive_base):
-                            for today in os.listdir(archive_base):
-                                target = os.path.join(archive_base, today, session_id)
-                                if os.path.exists(target):
-                                    for fn in os.listdir(target):
-                                        if fn.lower().endswith((".mp4", ".avi", ".mov", ".mkv", ".webm")):
-                                            potential_videos.append(os.path.join(target, fn))
-                except Exception:
-                    pass
 
                 for video_path in potential_videos:
                     readable, _, _, _, preview_bytes = _probe_video_preview(video_path, seek_last=True)
@@ -792,8 +826,7 @@ async def start_path_inference(data: StartPathInferenceRequest):
 
         session = ml_inference_service.sessions.get(session_id)
         if session:
-            session_dir = os.path.join(_get_base_output_dir(), session_id)
-            os.makedirs(session_dir, exist_ok=True)
+            session_dir = _build_session_dir(filename, session_id)
 
             session["session_dir"] = session_dir
             session["inference_video_path"] = video_path

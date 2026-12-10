@@ -76,7 +76,7 @@ export function useAnomalyStatus({
         type: 'NONE',
         message: 'WARMING',
         subMessage: 'Warming up AI engine and acquiring targets...',
-        detectedCount: backendStats.detected_duck_count,
+        detectedCount: backendStats.detected_duck_count ?? backendStats.counts?.ducks ?? 0,
         expectedCount: expectedDucks,
         difference: 0,
         foreignSpecies: [],
@@ -85,10 +85,10 @@ export function useAnomalyStatus({
     }
 
     const backendReasons: string[] = Array.isArray(backendStats.reasons) ? backendStats.reasons : [];
-    const isWarmingUp = backendStatus === 'WARMING' || backendStats.anchor_locked === false;
-    const hasHand = backendStatus === 'HAND' || backendStats.hand_detected === true;
+    const isWarmingUp = backendStatus === 'WARMING' || backendStats.state === 'start' || backendStats.anchor_locked === false;
+    const hasHand = backendStatus === 'HAND' || backendStats.hand_detected === true || backendStats.paused === true;
 
-    const backendDetected = Number(backendStats.detected_duck_count);
+    const backendDetected = Number(backendStats.detected_duck_count ?? backendStats.counts?.ducks);
     const backendExpected = Number(backendStats.expected_duck_count);
     const expectedFromMl = Number.isFinite(backendExpected) && backendExpected > 0
       ? backendExpected
@@ -108,7 +108,7 @@ export function useAnomalyStatus({
       }
     }
 
-    const backendForeign = Number(backendStats.detected_other_toy_count);
+    const backendForeign = Number(backendStats.detected_other_toy_count ?? backendStats.counts?.non_ducks);
     const foreignCount = Number.isFinite(backendForeign)
       ? backendForeign
       : ducks.filter((duck) => duck.species === 'Unknown' && !duck.provisional).length;

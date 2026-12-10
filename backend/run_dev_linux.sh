@@ -16,7 +16,7 @@ if ! "$BACKEND_DIR/.venv/bin/python" -c "import fastapi, uvicorn, cv2, torch, to
   "$BACKEND_DIR/.venv/bin/python" -m pip install --quiet --prefer-binary -r "$BACKEND_DIR/requirements.txt"
 fi
 
-WHL_FILE="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1 || true)"
+WHL_FILE="$(find "$BACKEND_DIR/app/ml/whl" -maxdepth 1 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1 || true)"
 if [[ -n "$WHL_FILE" && -f "$WHL_FILE" ]]; then
   EXPECTED_VER="$(basename "$WHL_FILE" | sed -E 's/^traycount-([0-9]+(\.[0-9]+)*).*/\1/')"
   INSTALLED_VER="$("$BACKEND_DIR/.venv/bin/python" -c "import importlib.metadata as md; print(md.version('traycount'))" 2>/dev/null || true)"

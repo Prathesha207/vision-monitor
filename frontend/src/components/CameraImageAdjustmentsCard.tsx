@@ -600,7 +600,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
             Output Folder
           </div>
           <div
-            title={config?.recordingVideoPath || 'Default: Desktop/recordings & Desktop/inference_results'}
+            title={config?.recordingVideoPath || 'Default: Desktop/duck_recordings & Desktop/duck_inference_results'}
             className="text-[10px] font-mono text-[var(--text-primary)] truncate"
           >
             {config?.recordingVideoPath?.trim() ? config.recordingVideoPath : 'Default (Desktop)'}
@@ -860,7 +860,7 @@ export const CameraImageAdjustmentsCard: React.FC<CameraImageAdjustmentsCardProp
         </div>
         <div className="flex items-center gap-1.5">
           <div
-            title={config?.recordingVideoPath || 'Default (Desktop/recordings & Desktop/inference_results)'}
+            title={config?.recordingVideoPath || 'Default (Desktop/duck_recordings & Desktop/duck_inference_results)'}
             className="flex-1 min-w-0 h-7 px-2 rounded-lg bg-[var(--bg-card-subtle)] border border-[var(--border-color)] flex items-center text-[10px] font-mono text-[var(--text-primary)]"
           >
             <span className="truncate">

@@ -400,22 +400,25 @@ if ($CudaFinalCheck -like 'CUDA_ACTIVE:*') {
 Write-Host ""
 Write-Host "[5/7] Verifying TrayCount ML package..." -ForegroundColor Yellow
 
-$TrayCountInstalled = & $VenvPython -c "from traycount import TrayCounter; print('INSTALLED')" 2>$null
-if ($TrayCountInstalled -eq 'INSTALLED' -and -not $Clean) {
-    Write-Host "[OK] TrayCount package is already installed." -ForegroundColor Green
-} else {
-    $WhlDir = Join-Path $BackendDir 'app\ml\whl'
-    $SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
-    $TrayCountWheel = Get-ChildItem -Path $SearchRoot -Filter 'traycount-*.whl' -Recurse -ErrorAction SilentlyContinue |
+$WhlDir = Join-Path $BackendDir 'app\ml\whl'
+$TrayCountWheel = if (Test-Path $WhlDir) {
+    Get-ChildItem -Path $WhlDir -Filter 'traycount-*.whl' -ErrorAction SilentlyContinue |
         Sort-Object {
             if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
                 try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
             } else {
                 [System.Version]'0.0.0'
             }
-        } -Descending |
-        Select-Object -First 1
+        }, LastWriteTime -Descending | Select-Object -First 1
+} else { $null }
 
+$ExpectedWhlVer = if ($TrayCountWheel -and ($TrayCountWheel.Name -match 'traycount-([0-9]+(\.[0-9]+)*)')) { $matches[1] } else { '' }
+$InstalledWhlVer = (& $VenvPython -c "import importlib.metadata as md; from traycount.pipeline import TrayCounter; print(md.version('traycount'))" 2>$null)
+if ($LASTEXITCODE -ne 0) { $InstalledWhlVer = '' }
+
+if ($InstalledWhlVer -and (-not $ExpectedWhlVer -or $InstalledWhlVer -eq $ExpectedWhlVer) -and -not $Clean) {
+    Write-Host "[OK] TrayCount package is already installed ($InstalledWhlVer)." -ForegroundColor Green
+} else {
     if (-not $TrayCountWheel) {
         throw "The bundled traycount wheel is missing from app\ml\whl."
     }
@@ -480,7 +483,7 @@ try:
     import huggingface_hub
     import mediapipe
     from ultralytics import YOLO
-    from traycount import TrayCounter
+    from traycount.pipeline import TrayCounter
     tv = importlib.metadata.version('torchvision')
     tc = importlib.metadata.version('traycount')
     print(f'PASS|{torch.__version__}|{tv}|{tc}')

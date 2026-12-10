@@ -97,7 +97,7 @@ fi
 python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
 
 # 3. Install bundled TrayCount wheel
-TRAYCOUNT_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
+TRAYCOUNT_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" -maxdepth 1 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
 [[ -n "$TRAYCOUNT_WHEEL" ]] || { echo "The bundled traycount wheel is missing from app/ml/whl."; exit 1; }
 python -m pip install --no-deps --force-reinstall "$TRAYCOUNT_WHEEL"
 
@@ -105,7 +105,7 @@ cd "$BACKEND_DIR"
 rm -rf "$BACKEND_DIR/build" "$BACKEND_DIR/dist"
 
 DATA_ARGS=()
-for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model" "alembic"; do
+for DATA_DIR in "app/ml/config" "app/ml/weights" "app/ml/model" "app/ml/whl" "alembic"; do
   if [[ -d "$BACKEND_DIR/$DATA_DIR" ]]; then
     DATA_ARGS+=(--add-data "$BACKEND_DIR/$DATA_DIR:$DATA_DIR")
   fi

@@ -60,6 +60,8 @@ export function useInferenceLoop({
   setLastVideoFrame?: (frame: string | undefined) => void;
 }) {
   const seenIdEventsRef = useRef<Set<string>>(new Set());
+  const isPausedRef = useRef<boolean>(isPaused);
+  isPausedRef.current = isPaused;
 
   const processIdEvents = (rawEvents: any) => {
     if (!Array.isArray(rawEvents) || rawEvents.length === 0) return;
@@ -125,16 +127,20 @@ export function useInferenceLoop({
     if (isLive) {
       let ws: WebSocket | null = null;
       let isMounted = true;
-      const connectWs = () => {
-        const wsUrl = getApiBaseUrl().replace('http', 'ws') + '/oak/inference/ws/live';
-        ws = new WebSocket(wsUrl);
-        ws.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data);
-            if (!isMounted) return;
-            useInferenceStore.getState().setStats(data);
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let latestPayload: any = null;
+      let isProcessingFrame = false;
+
+      const drainLatestFrame = async () => {
+        if (isProcessingFrame) return;
+        isProcessingFrame = true;
+        try {
+          while (isMounted && latestPayload) {
+            const data = latestPayload;
+            latestPayload = null;
 
             if (data.status === 'error' || data.status === 'stopped' || data.done) {
+              useInferenceStore.getState().setStats(data);
               setIsPaused?.(false);
               setIsRunning(false);
               if (data.status === 'error') {
@@ -145,34 +151,85 @@ export function useInferenceLoop({
               return;
             }
 
-            if (typeof data.frame === 'string' && data.frame.startsWith('data:image') && setLastCameraFrame) {
+            if (isPausedRef.current) {
+              continue;
+            }
+
+            if (data.status === 'queued' || data.status === 'idle') {
+              useInferenceStore.getState().setStats(data);
+              continue;
+            }
+
+            const isValidFrame = typeof data.frame === 'string' && data.frame.startsWith('data:image');
+            if (isValidFrame && setLastCameraFrame) {
+              const img = new Image();
+              img.src = data.frame;
+              if (img.decode) {
+                try {
+                  await img.decode();
+                } catch {
+                  continue;
+                }
+              }
+              if (!isMounted || isPausedRef.current) continue;
+              // Drop superseded frames if a newer WS message arrived during decode
+              if (latestPayload && !latestPayload.done && latestPayload.status !== 'error' && latestPayload.status !== 'stopped') {
+                continue;
+              }
               setLastCameraFrame(data.frame);
             }
-            if (data.status !== 'queued' && data.status !== 'idle') {
-              setFps(data.metrics?.fps || data.fps || 0);
-              setFramesProcessed(data.frames_processed || 0);
-              setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.metrics?.fps || data.fps || 30)));
 
-              if (data.video_width && data.video_height) {
-                setVideoDimensions({ width: data.video_width, height: data.video_height });
-              }
+            if (!isMounted || isPausedRef.current) continue;
+            useInferenceStore.getState().setStats(data);
+            setFps(data.metrics?.fps || data.fps || 0);
+            setFramesProcessed(data.frames_processed || 0);
+            setUptimeSeconds(Math.floor((data.frames_processed || 0) / (data.metrics?.fps || data.fps || 30)));
 
-              const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
-              const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
-              processIdEvents(data.id_events);
-              const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
-              if (data.status !== "HAND" && !data.hand_detected) {
-                setDucks(incomingDucks);
-              }
+            if (data.video_width && data.video_height) {
+              setVideoDimensions({ width: data.video_width, height: data.video_height });
             }
-          } catch (e) { }
+
+            const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
+            const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
+            processIdEvents(data.id_events);
+            const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
+            if (data.status !== "HAND" && !data.hand_detected && !data.paused) {
+              setDucks(incomingDucks);
+            }
+          }
+        } finally {
+          isProcessingFrame = false;
+        }
+      };
+
+      const connectWs = () => {
+        if (!isMounted) return;
+        const wsUrl = getApiBaseUrl().replace('http', 'ws') + '/oak/inference/ws/live';
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            if (!isMounted) return;
+            if (isPausedRef.current && !data.done && data.status !== 'stopped' && data.status !== 'error') {
+              return;
+            }
+            latestPayload = data;
+            void drainLatestFrame();
+          } catch { }
         };
         ws.onclose = () => {
-          if (isMounted) setTimeout(connectWs, 2000);
+          if (isMounted) {
+            reconnectTimer = setTimeout(connectWs, 2000);
+          }
         };
       };
       connectWs();
-      return () => { isMounted = false; if (ws) ws.close(); };
+      return () => {
+        isMounted = false;
+        latestPayload = null;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        if (ws) ws.close();
+      };
     }
 
     const sessionId = effectiveVideoSessionId as string;
@@ -228,7 +285,7 @@ export function useInferenceLoop({
         processIdEvents(data.id_events);
         const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
 
-        if (data.status !== 'HAND' && !data.hand_detected) {
+        if (data.status !== 'HAND' && !data.hand_detected && !data.paused) {
           setDucks(incomingDucks);
         }
 
@@ -337,6 +394,7 @@ export function useInferenceLoop({
 
     if (shouldPause) {
       setIsPaused?.(true);
+      useInferenceStore.getState().setStats({ status: 'paused' });
       showToast('info', 'Inference paused. Press Space or click Resume.');
       addLog('Inference paused • Model evaluation temporarily suspended.', 'info');
       if (effectiveVideoSid) {
@@ -348,6 +406,7 @@ export function useInferenceLoop({
       }
     } else {
       setIsPaused?.(false);
+      useInferenceStore.getState().setStats({ status: 'processing' });
       showToast('success', 'Inference resumed');
       addLog('Inference resumed.', 'info');
       if (effectiveVideoSid) {

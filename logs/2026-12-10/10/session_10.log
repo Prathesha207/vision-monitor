@@ -1,0 +1,7 @@
+2026-12-10 10:17:02,856 | INFO | traycount-ml | Loading TrayCounter model from D:\duck-monitor\backend\app\ml\config\config.yaml...
+2026-12-10 10:17:23,171 | INFO | timm.models._builder | Loading pretrained weights from file (D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors)
+2026-12-10 10:17:23,210 | INFO | timm.models._helpers | Loaded  from checkpoint 'D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors'
+2026-12-10 10:17:23,220 | INFO | timm.layers.pos_embed | Resized position embedding: (37, 37) to (16, 16).
+2026-12-10 10:17:26,994 | INFO | traycount-ml | Resetting TrayCounter for session test_new (fps=30.0, expected=18)
+2026-12-10 10:17:27,183 | INFO | camera-inference | Cleared camera session test_new
+2026-12-10 10:17:27,446 | INFO | traycount-ml | Unloaded shared TrayCounter model and freed GPU memory.

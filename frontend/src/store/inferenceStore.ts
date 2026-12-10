@@ -22,7 +22,7 @@ export interface Detection {
 // frame 1 it's always one of the FrameStatus values below. The session-
 // lifecycle values only show up before processing starts or after it ends.
 export type SessionLifecycleStatus =
-  | 'idle' | 'queued' | 'processing' | 'completed' | 'error' | 'stopped';
+  | 'idle' | 'queued' | 'processing' | 'paused' | 'completed' | 'error' | 'stopped';
 export type FrameStatus = 'WARMING' | 'NORMAL' | 'ANOMALY' | 'HAND';
 
 export interface InferenceStats {
@@ -102,6 +102,42 @@ const initialStats: InferenceStats = {
   original_filename: null,
 };
 
+const toJpegDataUri = (val: unknown): string | undefined => {
+  if (typeof val !== 'string' || !val) return undefined;
+  return val.startsWith('data:image') ? val : `data:image/jpeg;base64,${val}`;
+};
+
+const normalizeThumbEntries = (rawThumbs: any): any[] => {
+  if (Array.isArray(rawThumbs)) {
+    return rawThumbs
+      .filter((t) => t && t.id !== undefined && t.id !== null)
+      .map((t) => ({
+        ...t,
+        thumbnail: toJpegDataUri(t.thumbnail) ?? t.thumbnail,
+      }));
+  }
+  if (rawThumbs && typeof rawThumbs === 'object') {
+    return Object.entries(rawThumbs)
+      .filter(([, b64]) => typeof b64 === 'string' && b64.length > 0)
+      .map(([tid, b64]) => ({
+        id: Number.isFinite(Number(tid)) ? Number(tid) : tid,
+        thumbnail: toJpegDataUri(b64),
+      }));
+  }
+  return [];
+};
+
+const normalizeIdEvent = (ev: any): any => {
+  if (!ev || typeof ev !== 'object') return ev;
+  if (!ev.thumbnails || typeof ev.thumbnails !== 'object') return ev;
+  const normThumbs: Record<string, string> = {};
+  Object.entries(ev.thumbnails).forEach(([tid, val]) => {
+    const uri = toJpegDataUri(val);
+    if (uri) normThumbs[String(tid)] = uri;
+  });
+  return { ...ev, thumbnails: normThumbs };
+};
+
 export const useInferenceStore = create<InferenceStoreState>((set) => ({
   stats: initialStats,
   isVideoLoading: false,
@@ -109,18 +145,21 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
   setIsRecording: (recording) => set({ isRecording: recording }),
   setVideoLoading: (loading) => set({ isVideoLoading: loading }),
   setStats: (newStats) => set((state) => {
-    let mergedThumbnails = state.stats.thumbnails || [];
-    if (Array.isArray(newStats.thumbnails) && newStats.thumbnails.length > 0) {
+    const prevThumbs = Array.isArray(state.stats.thumbnails) ? state.stats.thumbnails : [];
+    const incomingThumbs = normalizeThumbEntries(newStats.thumbnails);
+    let mergedThumbnails = prevThumbs;
+    if (incomingThumbs.length > 0) {
       const byId = new Map<string, any>();
-      mergedThumbnails.forEach((t: any) => {
+      prevThumbs.forEach((t: any) => {
         byId.set(String(t.id), t);
       });
       let changed = false;
-      newStats.thumbnails.forEach((t: any) => {
+      incomingThumbs.forEach((t: any) => {
         const key = String(t.id);
         const prev = byId.get(key);
         if (!prev || prev.thumbnail !== t.thumbnail || prev.event !== t.event || prev.frame !== t.frame) {
           byId.set(key, {
+            ...prev,
             ...t,
             thumbnail: t.thumbnail || prev?.thumbnail,
           });
@@ -131,6 +170,7 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
         mergedThumbnails = Array.from(byId.values());
       }
     }
+
     let mergedIdEvents = state.stats.id_events || [];
     if (Array.isArray(newStats.id_events) && newStats.id_events.length > 0) {
       const seen = new Set(
@@ -142,22 +182,55 @@ export const useInferenceStore = create<InferenceStoreState>((set) => ({
         const sig = `${ev.frame_index}_${ev.type}_${(ev.ids || []).join(',')}`;
         if (!seen.has(sig)) {
           seen.add(sig);
-          additions.push(ev);
+          additions.push(normalizeIdEvent(ev));
         }
       });
       if (additions.length > 0) {
         mergedIdEvents = [...mergedIdEvents, ...additions].slice(-100);
       }
     }
+
+    const rawStatus = (newStats.status ?? state.stats.status) as string;
+    const isWarming = rawStatus === 'WARMING' || newStats.state === 'start';
+    const isPausedHand = Boolean(newStats.hand_detected ?? newStats.paused ?? (rawStatus === 'HAND'));
+    const anchorLocked =
+      typeof newStats.anchor_locked === 'boolean'
+        ? newStats.anchor_locked
+        : (!isWarming && (rawStatus === 'NORMAL' || rawStatus === 'ANOMALY' || rawStatus === 'HAND'));
+    const detectedDuckCount =
+      newStats.detected_duck_count ??
+      newStats.counts?.ducks ??
+      (isPausedHand ? state.stats.detected_duck_count : 0);
+    const detectedOtherToyCount =
+      newStats.detected_other_toy_count ??
+      newStats.counts?.non_ducks ??
+      (isPausedHand ? state.stats.detected_other_toy_count : 0);
+    const latencyBreakdown =
+      newStats.latency_breakdown ??
+      (typeof newStats.latency_ms === 'object' && newStats.latency_ms !== null
+        ? newStats.latency_ms
+        : state.stats.latency_breakdown);
+
     return {
       stats: {
         ...state.stats,
         ...newStats,
+        detected_duck_count: detectedDuckCount,
+        detected_other_toy_count: detectedOtherToyCount,
+        anchor_locked: anchorLocked,
+        hand_detected: isPausedHand,
+        latency_breakdown: latencyBreakdown,
         thumbnails: mergedThumbnails,
         id_events: mergedIdEvents,
       },
     };
   }),
-  replaceStats: (stats) => set({ stats }),
+  replaceStats: (stats) => set({
+    stats: {
+      ...stats,
+      thumbnails: normalizeThumbEntries(stats.thumbnails),
+      id_events: Array.isArray(stats.id_events) ? stats.id_events.map(normalizeIdEvent) : [],
+    },
+  }),
   resetStats: () => set({ stats: initialStats }),
 }));

@@ -1,0 +1,19 @@
+2026-12-09 16:02:08,302 | INFO | traycount-ml | Loading TrayCounter model from D:\duck-monitor\backend\app\ml\config\config.yaml...
+2026-12-09 16:02:24,215 | INFO | timm.models._builder | Loading pretrained weights from file (D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors)
+2026-12-09 16:02:24,229 | INFO | timm.models._helpers | Loaded  from checkpoint 'D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors'
+2026-12-09 16:02:24,238 | INFO | timm.layers.pos_embed | Resized position embedding: (37, 37) to (16, 16).
+2026-12-09 16:02:27,280 | INFO | traycount-ml | Unloaded shared TrayCounter model and freed GPU memory.
+2026-12-09 16:07:21,153 | INFO | traycount-ml | Loading TrayCounter model from D:\duck-monitor\backend\app\ml\config\config.yaml...
+2026-12-09 16:07:30,832 | INFO | timm.models._builder | Loading pretrained weights from file (D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors)
+2026-12-09 16:07:30,838 | INFO | timm.models._helpers | Loaded  from checkpoint 'D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors'
+2026-12-09 16:07:30,841 | INFO | timm.layers.pos_embed | Resized position embedding: (37, 37) to (16, 16).
+2026-12-09 16:07:32,869 | INFO | camera-inference | Resetting TrayCounter for camera session direct_test (fps=30.0, expected=18)
+2026-12-09 16:07:32,901 | INFO | camera-inference | Cleared camera session direct_test
+2026-12-09 16:07:33,118 | INFO | traycount-ml | Unloaded shared TrayCounter model and freed GPU memory.
+2026-12-09 16:10:55,734 | INFO | traycount-ml | Loading TrayCounter model from D:\duck-monitor\backend\app\ml\config\config.yaml...
+2026-12-09 16:11:05,522 | INFO | timm.models._builder | Loading pretrained weights from file (D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors)
+2026-12-09 16:11:05,530 | INFO | timm.models._helpers | Loaded  from checkpoint 'D:\duck-monitor\backend\app\ml\weights\dinov2_vits14.safetensors'
+2026-12-09 16:11:05,532 | INFO | timm.layers.pos_embed | Resized position embedding: (37, 37) to (16, 16).
+2026-12-09 16:11:07,880 | INFO | camera-inference | Resetting TrayCounter for camera session ctest (fps=30.0, expected=18)
+2026-12-09 16:11:07,907 | INFO | camera-inference | Cleared camera session ctest
+2026-12-09 16:11:08,152 | INFO | traycount-ml | Unloaded shared TrayCounter model and freed GPU memory.

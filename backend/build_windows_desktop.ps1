@@ -108,15 +108,16 @@ if (Test-Path $ReqFile) {
 
 # 3. Install bundled TrayCount wheel
 $WhlDir = Join-Path $BackendDir 'app\ml\whl'
-$SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
-$TrayCountWheel = Get-ChildItem -Path $SearchRoot -Filter 'traycount-*.whl' -Recurse |
-  Sort-Object {
-    if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
-      try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
-    } else {
-      [System.Version]'0.0.0'
-    }
-  } -Descending | Select-Object -First 1
+$TrayCountWheel = if (Test-Path $WhlDir) {
+  Get-ChildItem -Path $WhlDir -Filter 'traycount-*.whl' |
+    Sort-Object {
+      if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
+        try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
+      } else {
+        [System.Version]'0.0.0'
+      }
+    }, LastWriteTime -Descending | Select-Object -First 1
+} else { $null }
 if (-not $TrayCountWheel) { throw 'The bundled traycount wheel is missing from app\ml\whl.' }
 
 & $VenvPython -m pip install --prefer-binary --no-deps --force-reinstall $TrayCountWheel.FullName
@@ -131,7 +132,7 @@ if (-not $SkipPyInstaller -or -not (Test-Path (Join-Path $BackendDir 'dist\backe
     $PyInstallerArgs = @(
       '--noconfirm', '--clean', '--onedir', '--name', 'backend', 'run.py'
     )
-    foreach ($dataFolder in @('app/ml/config', 'app/ml/weights', 'app/ml/model', 'alembic')) {
+    foreach ($dataFolder in @('app/ml/config', 'app/ml/weights', 'app/ml/model', 'app/ml/whl', 'alembic')) {
       if (Test-Path (Join-Path $BackendDir $dataFolder)) {
         $PyInstallerArgs += @('--add-data', "$dataFolder;$dataFolder")
       }

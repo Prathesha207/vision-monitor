@@ -86,27 +86,37 @@ def draw_overlay(
 ):
     overlay_frame = frame.copy()
 
-    # ── Bounding boxes ─────────────────────────────────────────────────
+    # ── Bounding boxes / outlines (supports both raw TrayCounter toys[] and detections[]) ─
     for d in detections:
-        # Check if it's the old contour style or new bbox style
         contour = d.get("contour")
         if contour and len(contour) > 2:
             pts = np.array(contour, np.int32)
             cv2.polylines(overlay_frame, [pts], isClosed=True, color=(0, 255, 0), thickness=2)
-            
+
+        outline = d.get("outline")
+        is_non_duck = (d.get("kind") == "non_duck") or (d.get("species") not in (None, "Duck", "duck"))
+        is_anomaly = bool(d.get("isAnomaly", False) or is_non_duck)
+        color = (0, 0, 255) if is_anomaly else (0, 255, 0)
+
+        if isinstance(outline, list):
+            for poly in outline:
+                if isinstance(poly, list) and len(poly) >= 3:
+                    cv2.polylines(overlay_frame, [np.array(poly, np.int32)], isClosed=True, color=color, thickness=2)
+
         bbox = d.get("bbox") or d.get("box")
+        if not (bbox and len(bbox) == 4) and isinstance(outline, list):
+            pts_flat = [pt for poly in outline if isinstance(poly, list) for pt in poly]
+            if pts_flat:
+                xs = [p[0] for p in pts_flat]
+                ys = [p[1] for p in pts_flat]
+                bbox = [min(xs), min(ys), max(xs), max(ys)]
+
         if bbox and len(bbox) == 4:
             x1, y1, x2, y2 = map(int, bbox)
-            
-            # Change color if anomaly
-            is_anomaly = d.get("isAnomaly", False) or d.get("species") not in ["Duck", "duck"]
-            color = (0, 0, 255) if is_anomaly else (0, 255, 0)
-            
             cv2.rectangle(overlay_frame, (x1, y1), (x2, y2), color, 2)
-            
-            label = d.get("species", "Duck")
-            conf = d.get("confidence", d.get("conf", 0.0))
-            text = f"{label} {int(conf * 100)}%"
+            label = d.get("species") or ("Non-duck" if d.get("kind") == "non_duck" else "Duck")
+            conf = d.get("confidence", d.get("conf")) or 0.0
+            text = f"#{d['id']} {label} {int(conf * 100)}%" if d.get("id") is not None else f"{label} {int(conf * 100)}%"
             cv2.putText(overlay_frame, text, (x1, max(y1 - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
     # ── Status badge ────────────────────────────────────────
@@ -181,7 +191,7 @@ class InferenceRecorder:
 
         now         = datetime.now()
         date_folder = now.strftime("%Y-%m-%d")
-        _sid_safe   = session_id.replace("/", "_").replace(":", "-").replace(" ", "_")
+        time_stamp  = now.strftime("%Y-%m-%d_%H-%M-%S")
 
         fmt = (recording_format or "FFV1").upper()
         options = {}
@@ -204,10 +214,10 @@ class InferenceRecorder:
             options    = {"level": "3"}
 
         if video_name:
-            video_stem = os.path.splitext(video_name)[0]
-            base_name  = f"{video_stem}_PENDING_{_sid_safe}{_ext}"
+            video_stem = os.path.splitext(os.path.basename(video_name))[0]
+            base_name  = f"{video_stem}_{time_stamp}_PENDING{_ext}"
         else:
-            base_name = now.strftime("session_%Y-%m-%d_%H-%M-%S-%f_PENDING") + f"_{_sid_safe}{_ext}"
+            base_name = f"duck_camera_{time_stamp}_PENDING{_ext}"
 
         base_path = str(get_inference_results_base_dir())
 
@@ -240,7 +250,7 @@ class InferenceRecorder:
                 return None, None
 
         if record_processed:
-            pending_dir = os.path.join(self._root, "processed", "PENDING")
+            pending_dir = os.path.join(self._root, "camera", "PENDING")
             os.makedirs(pending_dir, exist_ok=True)
             path = os.path.join(pending_dir, base_name)
             self._processed_pending_path = path
@@ -251,7 +261,7 @@ class InferenceRecorder:
                 logger.error(f"[INFERENCE RECORDER] Processed container failed: {path}")
 
         if record_raw:
-            pending_dir = os.path.join(self._root, "raw", "PENDING")
+            pending_dir = os.path.join(self._root, "camera_raw", "PENDING")
             os.makedirs(pending_dir, exist_ok=True)
             path = os.path.join(pending_dir, base_name)
             self._raw_pending_path = path
@@ -340,7 +350,7 @@ class InferenceRecorder:
 
         processed_frame = draw_overlay(
             raw_frame,
-            detections=result.get("detections", []),
+            detections=result.get("toys", result.get("detections", [])),
             status=display_status,
         )
 
@@ -397,19 +407,22 @@ class InferenceRecorder:
         self._pad_and_stop()
 
         final    = self._final_status
-        # rsplit replaces the LAST _PENDING_ (the one we inserted, before the session id).
-        # Using replace(..., 1) would corrupt names like "my_PENDING_video_PENDING_sid.mkv".
-        new_name = f"_{final}_".join(self._base_name.rsplit("_PENDING_", 1))
+        new_name = f"_{final}".join(self._base_name.rsplit("_PENDING", 1))
 
         for pending_path, subfolder in [
-            (self._raw_pending_path,       "raw"),
-            (self._processed_pending_path, "processed"),
+            (self._raw_pending_path,       "camera_raw"),
+            (self._processed_pending_path, "camera"),
         ]:
             if not pending_path or not os.path.exists(pending_path):
                 continue
             dest_dir  = os.path.join(self._root, subfolder, final)
             os.makedirs(dest_dir, exist_ok=True)
             dest_path = os.path.join(dest_dir, new_name)
+            stem, ext = os.path.splitext(new_name)
+            suffix = 1
+            while os.path.exists(dest_path):
+                dest_path = os.path.join(dest_dir, f"{stem}_{suffix}{ext}")
+                suffix += 1
             try:
                 os.rename(pending_path, dest_path)
                 logger.info(

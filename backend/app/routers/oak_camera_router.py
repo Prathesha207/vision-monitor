@@ -636,6 +636,19 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                     break
                 continue
 
+            # Drain queue to always encode/send the freshest result without WS backlog
+            q = oak_camera_service._inference_result_queue
+            if q is not None:
+                while not q.empty():
+                    try:
+                        newer = q.get_nowait()
+                        if newer.get("done"):
+                            result = newer
+                            break
+                        result = newer
+                    except asyncio.QueueEmpty:
+                        break
+
             results_sent += 1
 
             # Terminal result — send it (without raw ndarray), then close cleanly
@@ -645,10 +658,11 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                 await websocket.send_json(done_payload)
                 break
 
+            n_det = len(result.get("toys", result.get("detections", [])))
             logger.info(
                 f"[INFERENCE WS] #{results_sent} → status={result.get('status')} | "
                 f"record={result.get('record')} | "
-                f"detections={len(result.get('detections', []))} | "
+                f"detections={n_det} | "
                 f"fps={result.get('metrics', {}).get('fps', '?')} | "
                 f"gpu={result.get('metrics', {}).get('gpu_pct', '?')}% | "
                 f"latency={result.get('metrics', {}).get('latency_ms', '?')}ms"
@@ -660,7 +674,15 @@ async def inference_ws(websocket: WebSocket, session_id: str):
                 loop = asyncio.get_running_loop()
 
                 def _encode(f=frame):
-                    ok_jpg, buf = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    h, w = f.shape[:2]
+                    if w > 1280:
+                        new_h = int(h * (1280.0 / w))
+                        f = cv2.resize(f, (1280, new_h), interpolation=cv2.INTER_LINEAR)
+                    ok_jpg, buf = cv2.imencode(
+                        ".jpg",
+                        f,
+                        [cv2.IMWRITE_JPEG_QUALITY, 75, cv2.IMWRITE_JPEG_OPTIMIZE, 0],
+                    )
                     if not ok_jpg:
                         return None
                     return "data:image/jpeg;base64," + base64.b64encode(buf).decode("ascii")

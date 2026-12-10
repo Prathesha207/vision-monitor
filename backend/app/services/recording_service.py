@@ -118,8 +118,14 @@ class RecordingSession:
                 options    = {"preset": "ultrafast", "tune": "zerolatency", "crf": "19"}
 
         self.session_id = session_id
-        self.filename = now.strftime(f"session_%Y-%m-%d_%H-%M-%S{ext}")
-        self.video_path = os.path.join(folder, self.filename)
+        rec_stem = now.strftime("duck_recording_%Y-%m-%d_%H-%M-%S")
+        candidate = os.path.join(folder, f"{rec_stem}{ext}")
+        suffix = 1
+        while os.path.exists(candidate):
+            candidate = os.path.join(folder, f"{rec_stem}_{suffix}{ext}")
+            suffix += 1
+        self.filename = os.path.basename(candidate)
+        self.video_path = candidate
         self.width  = width
         self.height = height
         self.fmt = fmt

@@ -105,7 +105,7 @@ fi
 python -m pip install --prefer-binary -r "$BACKEND_DIR/requirements.txt"
 
 # 3. Install bundled TrayCount wheel
-TRAYCOUNT_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" "$BACKEND_DIR/app/ml" -maxdepth 2 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
+TRAYCOUNT_WHEEL="$(find "$BACKEND_DIR/app/ml/whl" -maxdepth 1 -name 'traycount-*.whl' -print 2>/dev/null | sort -V -r | head -n 1)"
 if [[ -z "$TRAYCOUNT_WHEEL" ]]; then
   echo "ERROR: The bundled traycount wheel is missing from app/ml/whl."
   exit 1
@@ -117,7 +117,7 @@ python -m pip install --no-deps --force-reinstall "$TRAYCOUNT_WHEEL"
 python -c "
 import torch, torchvision, timm, safetensors, huggingface_hub, mediapipe, importlib.metadata as md
 from ultralytics import YOLO
-from traycount import TrayCounter
+from traycount.pipeline import TrayCounter
 print('PyTorch      :', torch.__version__)
 print('TorchVision  :', torchvision.__version__)
 print('TrayCount    :', md.version('traycount'))

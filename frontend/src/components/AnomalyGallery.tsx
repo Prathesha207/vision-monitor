@@ -285,32 +285,23 @@ export const DetectionGallery: React.FC<DetectionGalleryProps> = ({
     );
   }, [anomalyStatus]);
 
-  // Priority rank for sorting:
-  // 1. Other species (foreign/unknown)
-  // 2. Excess mask / false mask
-  // 3. Excess duck (above expected count)
-  // 4. Missing duck
-  // 5. Normal tracked ducks in numeric order
-  const rankOf = (d: DuckEntity) => {
-    if (isOtherDuck(d)) return 0;
-    if (isFalseMaskDuck(d)) return 1;
-    if (isExcessDuck(d)) return 2;
-    if (isMissingDuck(d)) return 3;
-    return 4;
-  };
-
   const sortedDucks = useMemo(() => {
-    const seen = new Set<string>();
-    const validDucks = ducks.filter((d) => {
-      if (d.species === 'Hand' || d.handDetected) return false;
-      if (seen.has(d.id)) return false;
-      seen.add(d.id);
-      return true;
+    const byId = new Map<string, DuckEntity>();
+    ducks.forEach((d) => {
+      if (d.species === 'Hand' || d.handDetected) return;
+      const cleanId = d.id.replace(/^other-/, '');
+      const normalized = cleanId === d.id ? d : { ...d, id: cleanId };
+      const prev = byId.get(cleanId);
+      if (!prev || (normalized.isAnomaly && !prev.isAnomaly)) {
+        byId.set(cleanId, {
+          ...prev,
+          ...normalized,
+          thumbnail: normalized.thumbnail || prev?.thumbnail,
+        });
+      }
     });
 
-    return validDucks.sort((a, b) => {
-      const rankDiff = rankOf(a) - rankOf(b);
-      if (rankDiff !== 0) return rankDiff;
+    return Array.from(byId.values()).sort((a, b) => {
       const numA = parseInt(a.id.replace(/\D/g, ''), 10) || 0;
       const numB = parseInt(b.id.replace(/\D/g, ''), 10) || 0;
       return numA - numB;
@@ -342,8 +333,7 @@ export const DetectionGallery: React.FC<DetectionGalleryProps> = ({
     if (count <= 10) return { cols: 5, rows: 2, textSize: 'text-[8.5px]', showBadge: false };
     if (count <= 12) return { cols: 4, rows: 3, textSize: 'text-[8.5px]', showBadge: false };
     if (count <= 15) return { cols: 5, rows: 3, textSize: 'text-[8px]', showBadge: false };
-    if (count <= 18) return { cols: 6, rows: 3, textSize: 'text-[7.5px]', showBadge: false };
-    if (count <= 20) return { cols: 5, rows: 4, textSize: 'text-[7.5px]', showBadge: false };
+    if (count <= 25) return { cols: 5, rows: Math.max(4, Math.ceil(count / 5)), textSize: 'text-[7.5px]', showBadge: false };
     const c = 6;
     const r = Math.max(1, Math.ceil(count / c));
     return { cols: c, rows: r, textSize: 'text-[7.5px]', showBadge: false };

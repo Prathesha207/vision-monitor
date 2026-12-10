@@ -34,16 +34,68 @@ function normalizeOutline(rawOutline: unknown, vw: number, vh: number): number[]
   return polys.length > 0 ? polys : undefined;
 }
 
+function toImageDataUri(src: unknown): string | undefined {
+  if (typeof src !== 'string' || !src) return undefined;
+  return src.startsWith('data:image') ? src : `data:image/jpeg;base64,${src}`;
+}
+
+function bboxFromOutlineOrCenter(d: any): [number, number, number, number] | undefined {
+  const existing = d.bbox || d.box;
+  if (Array.isArray(existing) && existing.length === 4) {
+    return existing as [number, number, number, number];
+  }
+  const outline = d.outline;
+  if (Array.isArray(outline)) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const poly of outline) {
+      if (!Array.isArray(poly)) continue;
+      for (const pt of poly) {
+        if (Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+          if (pt[0] < minX) minX = pt[0];
+          if (pt[1] < minY) minY = pt[1];
+          if (pt[0] > maxX) maxX = pt[0];
+          if (pt[1] > maxY) maxY = pt[1];
+        }
+      }
+    }
+    if (Number.isFinite(minX) && Number.isFinite(minY)) {
+      return [minX, minY, maxX, maxY];
+    }
+  }
+  const c = d.center;
+  if (Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])) {
+    return [c[0] - 20, c[1] - 20, c[0] + 20, c[1] + 20];
+  }
+  return undefined;
+}
+
 function getAllThumbnails(data: any): any[] {
-  const rawDataThumbs = Array.isArray(data.thumbnails) ? data.thumbnails : [];
+  let rawDataThumbs: any[] = [];
+  if (Array.isArray(data.thumbnails)) {
+    rawDataThumbs = data.thumbnails
+      .filter((t: any) => t && t.id !== undefined && t.id !== null)
+      .map((t: any) => ({ ...t, thumbnail: toImageDataUri(t.thumbnail) }));
+  } else if (data.thumbnails && typeof data.thumbnails === 'object') {
+    rawDataThumbs = Object.entries(data.thumbnails)
+      .filter(([, b64]) => typeof b64 === 'string' && b64.length > 0)
+      .map(([tid, b64]) => ({ id: tid, thumbnail: toImageDataUri(b64) }));
+  }
+
   const storeThumbs = Array.isArray(useInferenceStore.getState().stats?.thumbnails)
     ? useInferenceStore.getState().stats.thumbnails
     : [];
-  const allThumbnails = rawDataThumbs.length >= storeThumbs.length ? rawDataThumbs : storeThumbs;
 
-  allThumbnails.forEach((t: any) => {
-    if (t && t.id !== undefined && t.id !== null && t.thumbnail) {
-      lastKnownThumbnails.set(String(t.id), t.thumbnail);
+  const mergedById = new Map<string, any>();
+  [...storeThumbs, ...rawDataThumbs].forEach((t: any) => {
+    if (!t || t.id === undefined || t.id === null) return;
+    const key = String(t.id);
+    const uri = toImageDataUri(t.thumbnail);
+    const prev = mergedById.get(key);
+    if (uri) {
+      lastKnownThumbnails.set(key, uri);
+      mergedById.set(key, { ...prev, ...t, thumbnail: uri });
+    } else if (prev) {
+      mergedById.set(key, { ...prev, ...t, thumbnail: prev.thumbnail });
     }
   });
 
@@ -51,21 +103,25 @@ function getAllThumbnails(data: any): any[] {
     data.id_events.forEach((ev: any) => {
       if (!ev || ev.type === 'missing' || ev.type === 'sudden_jump' || !ev.thumbnails) return;
       Object.entries(ev.thumbnails).forEach(([tid, src]) => {
-        if (typeof src === 'string' && src) {
-          lastKnownThumbnails.set(String(tid), src);
+        const uri = toImageDataUri(src);
+        if (uri) {
+          const key = String(tid);
+          lastKnownThumbnails.set(key, uri);
+          const prev = mergedById.get(key);
+          mergedById.set(key, { ...prev, id: prev?.id ?? tid, thumbnail: uri });
         }
       });
     });
   }
 
-  return allThumbnails;
+  return Array.from(mergedById.values());
 }
 
 function findThumb(allThumbnails: any[], id: string, preferOther?: boolean): string | undefined {
   const thumbObj = allThumbnails.slice().reverse().find((t: any) => {
     const idMatches = String(t.id) === id || Number(t.id) === Number(id);
     if (!idMatches) return false;
-    if (preferOther === undefined) return true;
+    if (preferOther === undefined || !t.event) return true;
     return preferOther ? t.event === 'other_present' : t.event !== 'other_present';
   });
   return thumbObj?.thumbnail || lastKnownThumbnails.get(id);
@@ -92,13 +148,16 @@ export const mapDetectionsToDucks = (
     maskAnomalies.filter((m: any) => m.type === 'mask_missing').flatMap((m: any) => m.ids || []).map(String)
   );
 
-  const isWarmingUp = data.status === 'WARMING' || !data.anchor_locked;
+  const isWarmingUp = data.status === 'WARMING' || data.state === 'start' || data.anchor_locked === false;
   const allThumbnails = getAllThumbnails(data);
   const seenIds = new Set<string>();
+  const rawItems = Array.isArray(data.detections)
+    ? data.detections
+    : (Array.isArray(data.toys) ? data.toys : []);
 
-  if (Array.isArray(data.detections)) {
-    data.detections.forEach((d: any, idx: number) => {
-      const box = d.bbox || d.box;
+  if (rawItems.length > 0) {
+    rawItems.forEach((d: any, idx: number) => {
+      const box = bboxFromOutlineOrCenter(d);
       let px = 0, py = 0, pw = 0, ph = 0;
       if (Array.isArray(box) && box.length === 4) {
         px = (box[0] / vw) * 100;
@@ -107,15 +166,15 @@ export const mapDetectionsToDucks = (
         ph = ((box[3] - box[1]) / vh) * 100;
       }
 
-      const sp = String(d.class_name || d.species || '').toLowerCase();
-      const isDuck = sp === 'duck' || sp === '';
+      const sp = String(d.kind || d.class_name || d.species || '').toLowerCase();
       const isHand = sp === 'hand';
-      const isOther = !isDuck && !isHand;
-
-      const isProvisional = isWarmingUp || d.provisional === true;
       const hasLockedId = d.id !== null && d.id !== undefined && Number(d.id) > 0;
       const rawId = hasLockedId ? String(d.id) : `prov-${idx + 1}`;
-      const displayId = isOther ? `other-${rawId}` : rawId;
+      const isOther = !isHand && (otherSet.has(rawId) || missingOtherSet.has(rawId) || (sp !== 'duck' && sp !== ''));
+      const isDuck = !isHand && !isOther;
+
+      const isProvisional = isWarmingUp || d.provisional === true;
+      const displayId = rawId;
 
       if (seenIds.has(displayId)) return;
       seenIds.add(displayId);
@@ -160,7 +219,11 @@ export const mapDetectionsToDucks = (
         isOther || isExcess || isFalseMask || isMaskMissing || isMissing || d.isAnomaly === true
       );
 
-      const resolvedThumb = d.thumbnail || findThumb(allThumbnails, rawId, isOther) || lastKnownThumbnails.get(displayId);
+      const resolvedThumb =
+        toImageDataUri(d.thumbnail) ||
+        findThumb(allThumbnails, rawId, isOther) ||
+        lastKnownThumbnails.get(displayId) ||
+        lastKnownThumbnails.get(rawId);
       if (resolvedThumb) {
         lastKnownThumbnails.set(displayId, resolvedThumb);
       }
@@ -194,12 +257,12 @@ export const mapDetectionsToDucks = (
   // Inject missing ducks and missing non-ducks reported for this frame with their last known position/outline
   if (!isWarmingUp) {
     const injectMissing = (idStr: string, isMissingOther: boolean) => {
-      const otherPrefixed = `other-${idStr}`;
-      const existing = incomingDucks.find((d) => d.id === idStr || d.id === otherPrefixed);
-      const cached = lastKnownBBoxes.get(idStr) ?? lastKnownBBoxes.get(otherPrefixed);
+      const existing = incomingDucks.find((d) => d.id === idStr);
+      const cached = lastKnownBBoxes.get(idStr);
       if (existing) {
         existing.statusEvent = 'missing';
         existing.isAnomaly = true;
+        if (isMissingOther) existing.species = 'Unknown';
         if ((existing.width <= 0 || existing.height <= 0 || existing.x < 0) && cached) {
           existing.x = cached.x;
           existing.y = cached.y;
@@ -223,7 +286,7 @@ export const mapDetectionsToDucks = (
         vy: 0,
         heading: 0,
         isAnomaly: true,
-        thumbnail: findThumb(allThumbnails, idStr) || lastKnownThumbnails.get(otherPrefixed),
+        thumbnail: findThumb(allThumbnails, idStr, isMissingOther) || lastKnownThumbnails.get(idStr),
         provisional: false,
         statusEvent: 'missing',
       });
@@ -232,16 +295,25 @@ export const mapDetectionsToDucks = (
     missingSet.forEach((id) => injectMissing(id, false));
     missingOtherSet.forEach((id) => injectMissing(id, true));
 
-    // Inject mask anomalies (e.g. mask_missing) if enabled in config.yaml
+    // Inject or flag mask anomalies (e.g. mask_missing) if enabled in config.yaml
     maskAnomalies.forEach((m: any) => {
       const box = m.box;
       if (!Array.isArray(box) || box.length !== 4) return;
       (Array.isArray(m.ids) ? m.ids : []).forEach((idNum: any) => {
         const idStr = String(idNum);
-        if (incomingDucks.some((d) => d.id === idStr)) return;
+        const existing = incomingDucks.find((d) => d.id === idStr);
+        if (existing) {
+          existing.isAnomaly = true;
+          existing.statusEvent = m.type === 'false_mask' ? 'false_mask' : 'mask_missing';
+          existing.false_mask = m.type === 'false_mask';
+          existing.falseMask = m.type === 'false_mask';
+          existing.mask_anomaly = m.type;
+          existing.maskAnomaly = m.type;
+          return;
+        }
         incomingDucks.push({
           id: idStr,
-          species: 'Duck',
+          species: otherSet.has(idStr) ? 'Unknown' : 'Duck',
           confidence: 0,
           x: (box[0] / vw) * 100,
           y: (box[1] / vh) * 100,
@@ -262,16 +334,17 @@ export const mapDetectionsToDucks = (
       });
     });
 
-    // Preserve gallery cards for tracked session ducks when a mask momentarily flickers
-    if (data.anchor_locked || data.status === 'NORMAL') {
+    // Preserve gallery cards for tracked session toys when a mask momentarily flickers
+    if (!isWarmingUp || data.status === 'NORMAL' || data.status === 'ANOMALY') {
       allThumbnails.forEach((t: any) => {
-        const idStr = String(t.id);
+        const idStr = String(t.id).replace(/^other-/, '');
         if (incomingDucks.some((d) => d.id === idStr)) return;
-        if (t.event === 'other_present' || idStr.startsWith('other-')) return;
+        const isOtherThumb = t.event === 'other_present' || otherSet.has(idStr);
         const isExcess = excessSet.has(idStr);
+        const isAdded = addedSet.has(idStr);
         incomingDucks.push({
           id: idStr,
-          species: 'Duck',
+          species: isOtherThumb ? 'Unknown' : 'Duck',
           confidence: 0,
           x: -100,
           y: -100,
@@ -280,10 +353,10 @@ export const mapDetectionsToDucks = (
           vx: 0,
           vy: 0,
           heading: 0,
-          isAnomaly: isExcess,
-          thumbnail: t.thumbnail || lastKnownThumbnails.get(idStr),
+          isAnomaly: isOtherThumb || isExcess,
+          thumbnail: toImageDataUri(t.thumbnail) || lastKnownThumbnails.get(idStr),
           provisional: false,
-          statusEvent: isExcess ? 'excess' : 'confirmed',
+          statusEvent: isExcess ? 'excess' : isOtherThumb ? 'other_present' : isAdded ? 'added' : 'confirmed',
           excess: isExcess,
         });
       });

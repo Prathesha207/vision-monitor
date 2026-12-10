@@ -1,0 +1,147 @@
+"""
+camera_inference_service.py
+===========================
+Handles live, real-time per-frame inference (camera feeds, OAK streams, RTSP).
+
+When to use this file:
+- A caller (e.g. `oak_camera_service.py`) captures one frame at a time from a camera
+  and needs real-time duck detection, counting, and anomaly classification returned immediately.
+- Manages fast in-memory sessions, per-frame tracking states, anchor counts, and idle session eviction.
+
+When NOT to use this file:
+- If you are processing a full uploaded/recorded video file (MP4/AVI) in the background,
+  use `video_inference_service.py` instead!
+
+Main functions:
+- `run_inference(frame, session_id, expected_duck_count, video_name)`
+- `get_session_status(session_id)`
+- `update_expected_ducks(session_id, new_count)`
+- `clear_session(session_id)`
+
+The returned stats are the traycount wheel's own process_frame() result plus
+session_id / original_filename / frames_processed / fps / video_width / video_height.
+"""
+
+import threading
+from typing import Any, Dict, Optional, Tuple
+
+from app.ml.tray_engine import get_analyzer
+
+from app.core.logger import setup_logger
+
+logger = setup_logger("camera-inference")
+
+_sessions: Dict[str, Dict[str, Any]] = {}
+_expected_counts: Dict[str, int] = {}
+_sessions_lock = threading.Lock()
+
+
+def _release_session_entry(session_id: str, session: Dict[str, Any]) -> None:
+    if session.get("expected_duck_count") is not None:
+        _expected_counts[session_id] = session["expected_duck_count"]
+
+
+def _get_or_create_session(
+    session_id: str,
+    expected_duck_count: Optional[int],
+    original_filename: Optional[str],
+    fps: float = 30.0,
+) -> Dict[str, Any]:
+    # Fast path: session already exists, no need to touch the lock at all.
+    existing = _sessions.get(session_id)
+    if existing is not None:
+        return existing
+
+    # Load the shared TrayCounter outside _sessions_lock so a first-time model load
+    # never stalls update_expected_ducks or clear_session.
+    get_analyzer()
+
+    with _sessions_lock:
+        if session_id in _sessions:
+            return _sessions[session_id]
+
+        expected_duck_count = _expected_counts.get(session_id, expected_duck_count)
+
+        # TrayCounter is a shared stateful engine: evict any prior camera session
+        # before resetting it for this new session_id.
+        for prev_id in list(_sessions.keys()):
+            prev_sess = _sessions.pop(prev_id, None)
+            if prev_sess is not None:
+                _release_session_entry(prev_id, prev_sess)
+                logger.info(f"Replaced previous camera session {prev_id} with {session_id}")
+
+        try:
+            get_analyzer().reset(session_id, fps, expected_duck_count)
+        except Exception as e:
+            logger.error(f"Failed to initialize TrayCounter for camera: {e}", exc_info=True)
+            raise
+
+        session = {
+            "frames_processed": 0,
+            "expected_duck_count": expected_duck_count,
+            "original_filename": original_filename,
+        }
+        _sessions[session_id] = session
+        return session
+
+
+def run_inference(
+    frame,
+    session_id: str,
+    expected_duck_count: Optional[int] = None,
+    video_name: Optional[str] = None,
+    fps: float = 30.0,
+) -> Tuple[Dict[str, Any], Any]:
+    """Run one camera frame through TrayCounter and return (JSON-safe stats, raw_frame)."""
+    try:
+        session = _get_or_create_session(session_id, expected_duck_count, video_name, fps=fps)
+    except Exception as e:  # traycount missing, no CUDA GPU, weights not found, ...
+        logger.warning(f"Could not start camera session {session_id}: {e}")
+        return {"session_id": session_id, "status": "error",
+                "reasons": [str(e)], "frames_processed": 0}, frame
+
+    session["frames_processed"] += 1
+
+    try:
+        result = get_analyzer().infer(frame, session["expected_duck_count"])
+    except Exception as e:
+        logger.error(f"Error in TrayCounter for session {session_id}: {e}", exc_info=True)
+        return {"session_id": session_id, "status": "error",
+                "reasons": [str(e)], "frames_processed": session["frames_processed"]}, frame
+
+    stats = {
+        **result,
+        "session_id":        session_id,
+        "original_filename": session.get("original_filename"),
+        "frames_processed":  session["frames_processed"],
+        "fps":               round(float(result.get("fps") or 0), 1),
+        "video_width":       frame.shape[1],
+        "video_height":      frame.shape[0],
+    }
+
+    session["last_stats"] = stats
+    return stats, frame
+
+
+def get_session_status(session_id: str) -> Optional[Dict[str, Any]]:
+    session = _sessions.get(session_id)
+    if not session:
+        return None
+    return session.get("last_stats")
+
+
+def update_expected_ducks(session_id: str, count: int) -> None:
+    """Applied by TrayCounter.process_frame(expected_duck_count=...) from the next frame on."""
+    with _sessions_lock:
+        _expected_counts[session_id] = count
+        session = _sessions.get(session_id)
+        if session:
+            session["expected_duck_count"] = count
+
+
+def clear_session(session_id: str) -> None:
+    with _sessions_lock:
+        session = _sessions.pop(session_id, None)
+        if session:
+            _release_session_entry(session_id, session)
+            logger.info(f"Cleared camera session {session_id}")

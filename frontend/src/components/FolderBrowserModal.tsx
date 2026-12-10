@@ -280,7 +280,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         </div>
 
         <p className="text-[10px] text-[var(--text-muted)] font-mono truncate">
-          Files will be saved under: {currentPath ? `${currentPath}/recordings` : 'Desktop/recordings'} &amp; {currentPath ? `${currentPath}/inference_results` : 'Desktop/inference_results'}
+          Files will be saved under: {currentPath ? `${currentPath}/duck_recordings` : 'Desktop/duck_recordings'} &amp; {currentPath ? `${currentPath}/duck_inference_results` : 'Desktop/duck_inference_results'}
         </p>
       </div>
     </Modal>

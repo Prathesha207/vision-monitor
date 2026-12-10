@@ -538,19 +538,43 @@ class OakCameraService:
 
     # ── New method: background GPU sampler ───────────────────────────────────────
     def _start_gpu_sampler(self) -> None:
-        """Samples GPU every 2s in background — never blocks inference."""
+        """Samples GPU every 2s in background — uses pynvml when available, never blocks inference."""
+        if self._gpu_sampler_thread and self._gpu_sampler_thread.is_alive():
+            return
+
         def _loop():
             import subprocess
+            nvml_handle = None
+            try:
+                import pynvml
+                pynvml.nvmlInit()
+                nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            except Exception:
+                nvml_handle = None
+
             while not self._gpu_sampler_stop.is_set():
-                try:
-                    out = subprocess.check_output(
-                        ["nvidia-smi", "--query-gpu=utilization.gpu",
-                        "--format=csv,noheader,nounits"],
-                        timeout=1,
-                    )
-                    self._gpu_usage = float(out.decode().strip().split("\n")[0])
-                except Exception:
-                    self._gpu_usage = -1.0
+                if nvml_handle is not None:
+                    try:
+                        import pynvml
+                        rates = pynvml.nvmlDeviceGetUtilizationRates(nvml_handle)
+                        self._gpu_usage = float(rates.gpu)
+                    except Exception:
+                        self._gpu_usage = -1.0
+                else:
+                    try:
+                        out = subprocess.check_output(
+                            ["nvidia-smi", "--query-gpu=utilization.gpu",
+                             "--format=csv,noheader,nounits"],
+                            timeout=1,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        self._gpu_usage = float(out.decode().strip().split("\n")[0])
+                    except FileNotFoundError:
+                        self._gpu_usage = -1.0
+                        break
+                    except Exception:
+                        self._gpu_usage = -1.0
                 self._gpu_sampler_stop.wait(timeout=2.0)   # sleep 2s between polls
 
         self._gpu_sampler_stop.clear()
@@ -1587,6 +1611,8 @@ class OakCameraService:
 
                 # Always attach the exact frame that ran through TrayCounter so
                 # /inference/ws/live sends image + masks/detections in lockstep.
+                if self._inference_paused.is_set() or self._inference_stop.is_set():
+                    continue
                 result["_raw_frame"] = frame
 
                 # ── Push result to WebSocket ──────────────────────────────────
@@ -1944,16 +1970,36 @@ class OakCameraService:
             "total_videos": self._total_videos if offline else 1,
         }
 
+    def _drain_inference_queue(self) -> None:
+        q = self._inference_result_queue
+        if q is None:
+            return
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     def pause_inference(self) -> dict:
-        if not (self._inference_thread and self._inference_thread.is_alive()):
+        if not (self._inference_thread and self._inference_thread.is_alive()) or self._inference_stop.is_set():
             return {"status": "not_running"}
         self._inference_paused.set()
+        if self._inference_loop is not None:
+            try:
+                self._inference_loop.call_soon_threadsafe(self._drain_inference_queue)
+            except Exception:
+                pass
         logger.info("[INFERENCE] Paused")
         return {"status": "paused"}
 
     def resume_inference(self) -> dict:
-        if not (self._inference_thread and self._inference_thread.is_alive()):
+        if not (self._inference_thread and self._inference_thread.is_alive()) or self._inference_stop.is_set():
             return {"status": "not_running"}
+        if self._inference_loop is not None:
+            try:
+                self._inference_loop.call_soon_threadsafe(self._drain_inference_queue)
+            except Exception:
+                pass
         self._inference_paused.clear()
         logger.info("[INFERENCE] Resumed")
         return {"status": "resumed"}

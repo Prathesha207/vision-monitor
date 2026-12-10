@@ -338,7 +338,7 @@ export default function App() {
           const vw = data.video_width || DEFAULT_VIDEO_WIDTH;
           const vh = data.video_height || DEFAULT_VIDEO_HEIGHT;
           const incomingDucks = mapDetectionsToDucks(data, vw, vh, expectedDucks);
-          if (data.status !== 'HAND' && !data.hand_detected && incomingDucks.length > 0) {
+          if (data.status !== 'HAND' && !data.hand_detected && !data.paused && incomingDucks.length > 0) {
             setDucks(incomingDucks);
           }
 
@@ -723,7 +723,9 @@ export default function App() {
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLSelectElement
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLButtonElement ||
+        (e.target as HTMLElement)?.isContentEditable
       ) return;
       if (e.code === 'Space') { e.preventDefault(); handleToggleRunningRef.current(); }
       else if (e.code === 'KeyI') {
@@ -885,6 +887,7 @@ export default function App() {
               feedMode={feedMode}
               onFeedModeChange={setFeedMode}
               isRunning={isRunning}
+              isPaused={isPaused}
               isStarting={isStarting}
               onToggleRunning={handleToggleRunning}
               onStopInference={handleStopInference}

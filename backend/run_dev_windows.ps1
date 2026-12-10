@@ -39,28 +39,33 @@ if ($DepsOk -ne 'OK') {
     }
 }
 
-# 3. Fast pre-flight check: install bundled TrayCount wheel if missing
-$TrayCountOk = & $VenvPython -c "from traycount import TrayCounter; print('OK')" 2>$null
-if ($TrayCountOk -ne 'OK') {
-    $WhlDir = Join-Path $BackendDir 'app\ml\whl'
-    $SearchRoot = if (Test-Path $WhlDir) { $WhlDir } else { Join-Path $BackendDir 'app\ml' }
-    $TrayCountWheel = Get-ChildItem -Path $SearchRoot -Filter 'traycount-*.whl' -Recurse -ErrorAction SilentlyContinue |
+# 3. Fast pre-flight check: sync bundled TrayCount wheel in app\ml\whl with .venv
+$WhlDir = Join-Path $BackendDir 'app\ml\whl'
+$TrayCountWheel = if (Test-Path $WhlDir) {
+    Get-ChildItem -Path $WhlDir -Filter 'traycount-*.whl' -ErrorAction SilentlyContinue |
         Sort-Object {
             if ($_.Name -match 'traycount-([0-9]+(\.[0-9]+)*)') {
                 try { [System.Version]$matches[1] } catch { [System.Version]'0.0.0' }
             } else {
                 [System.Version]'0.0.0'
             }
-        } -Descending | Select-Object -First 1
-    if ($TrayCountWheel) {
-        Write-Host "[PRE-FLIGHT] Installing $($TrayCountWheel.Name)..." -ForegroundColor Yellow
+        }, LastWriteTime -Descending | Select-Object -First 1
+} else { $null }
+
+$ExpectedWhlVer = if ($TrayCountWheel -and ($TrayCountWheel.Name -match 'traycount-([0-9]+(\.[0-9]+)*)')) { $matches[1] } else { '' }
+$InstalledWhlVer = (& $VenvPython -c "import importlib.metadata as md; from traycount.pipeline import TrayCounter; print(md.version('traycount'))" 2>$null)
+if ($LASTEXITCODE -ne 0) { $InstalledWhlVer = '' }
+
+if ($TrayCountWheel) {
+    if ($InstalledWhlVer -ne $ExpectedWhlVer) {
+        Write-Host "[PRE-FLIGHT] Installing $($TrayCountWheel.Name) (was: '$InstalledWhlVer')..." -ForegroundColor Yellow
         & $VenvPython -m pip install --quiet --no-deps --force-reinstall $TrayCountWheel.FullName
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to install $($TrayCountWheel.Name)."
         }
-    } else {
-        Write-Host "[WARN] traycount wheel not found in app\ml\whl." -ForegroundColor Yellow
     }
+} elseif (-not $InstalledWhlVer) {
+    Write-Host "[WARN] traycount wheel not found in app\ml\whl." -ForegroundColor Yellow
 }
 
 # 4. Verify CUDA kernels when an NVIDIA GPU is present; auto-repair via setup if broken

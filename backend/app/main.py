@@ -141,10 +141,10 @@ def _preload_model_background():
     Sets _backend_ready=True only when preload succeeds."""
     global _backend_ready, _backend_error
     try:
-        from app.ml.ml_result_utils import TrayCounter, get_shared_tray_counter, resolve_config_path
+        from app.ml.tray_engine import get_analyzer, resolve_config_path
 
         cfg_path = resolve_config_path()
-        if TrayCounter is not None and os.path.exists(cfg_path):
+        if os.path.exists(cfg_path):
             logger.info("[STARTUP] Preloading TrayCounter ML model into memory (GPU if available)...")
             try:
                 try:
@@ -161,14 +161,14 @@ def _preload_model_background():
                             torch.set_float32_matmul_precision("high")
                 except Exception:
                     pass
-                get_shared_tray_counter(cfg_path)
+                get_analyzer()
                 logger.info("[STARTUP] TrayCounter ML model warm-up complete — GPU models loaded.")
             except Exception as load_err:
                 _backend_error = f"Model initialization failed: {load_err}"
                 logger.error(f"[STARTUP] TrayCounter model initialization failed: {load_err}", exc_info=True)
                 return
         else:
-            logger.info("[STARTUP] TrayCounter not available or config missing — skipping preload.")
+            logger.info("[STARTUP] TrayCounter config missing — skipping preload.")
 
         _backend_ready = True
         logger.info("[STARTUP] Backend ready.")
@@ -185,8 +185,8 @@ async def lifespan(app_instance):
     thread.start()
     yield
     try:
-        from app.ml.ml_result_utils import unload_shared_tray_counter
-        unload_shared_tray_counter()
+        from app.ml.tray_engine import unload_analyzer
+        unload_analyzer()
     except Exception as unload_err:
         logger.warning(f"[SHUTDOWN] TrayCounter unload failed: {unload_err}")
 

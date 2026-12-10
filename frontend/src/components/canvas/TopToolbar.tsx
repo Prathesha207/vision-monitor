@@ -5,6 +5,7 @@ import { playWaterDropSound } from '../../utils/audio';
 
 interface TopToolbarProps {
   isRunning: boolean;
+  isPaused?: boolean;
   hasActiveVideo: boolean;
   feedMode: 'raw' | 'inference';
   onFeedModeChange: (mode: 'raw' | 'inference') => void;
@@ -26,6 +27,7 @@ interface TopToolbarProps {
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
   isRunning,
+  isPaused = false,
   hasActiveVideo,
   feedMode,
   onFeedModeChange,
@@ -54,7 +56,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       <div className="pointer-events-auto flex items-center gap-2 min-w-0 shrink-0">
         {showInferenceStatus ? (
           <div className="flex items-center h-7 sm:h-8 px-2.5 sm:px-3 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border border-[var(--border-color)] shadow-xs shrink-0 select-none">
-            {anomalyStatus.message === 'WARMING' ? (
+            {isPaused ? (
+              <div className="flex items-center gap-1.5 text-amber-500 font-bold text-xs sm:text-sm">
+                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                <span>PAUSED</span>
+              </div>
+            ) : anomalyStatus.message === 'WARMING' ? (
               <div className="flex items-center gap-1.5 text-amber-500 font-bold text-xs sm:text-sm animate-pulse">
                 <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0 shadow-[0_0_6px_rgba(245,158,11,0.6)]" />
                 <span>WARMING</span>
@@ -99,7 +106,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             {isCameraSource && (
               <div className="flex items-center h-7 sm:h-8 p-0.5 rounded-xl bg-[var(--bg-card)]/95 backdrop-blur-md border border-[var(--border-color)] shadow-xs shrink-0">
                 <button
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.currentTarget.blur();
                     playWaterDropSound();
                     onFeedModeChange('raw');
                   }}
@@ -112,7 +120,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   RAW
                 </button>
                 <button
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.currentTarget.blur();
                     playWaterDropSound();
                     onFeedModeChange('inference');
                   }}

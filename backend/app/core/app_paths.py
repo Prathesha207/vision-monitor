@@ -111,32 +111,39 @@ def get_configured_output_base_dir() -> Path | None:
     return None
 
 
+import re
+
+
 def get_recordings_dir() -> Path:
-    """Return the root directory for camera recordings (custom folder/recordings or Desktop/recordings)."""
+    """Return the root directory for camera recordings (custom folder/duck_recordings or Desktop/duck_recordings)."""
     custom = get_configured_output_base_dir()
     if custom is not None:
-        out = custom if custom.name.lower() == "recordings" else (custom / "recordings")
+        out = custom if custom.name.lower() in ("duck_recordings", "recordings") else (custom / "duck_recordings")
         try:
             out.mkdir(parents=True, exist_ok=True)
             return out
         except Exception:
             pass
-    out = get_desktop_dir() / "recordings"
+    out = get_desktop_dir() / "duck_recordings"
     out.mkdir(parents=True, exist_ok=True)
     return out
 
 
 def get_inference_results_base_dir() -> Path:
-    """Return the root directory for inference results (custom folder/inference_results or Desktop/inference_results)."""
+    """Return the root directory for inference results (custom folder/duck_inference_results or Desktop/duck_inference_results)."""
     custom = get_configured_output_base_dir()
     if custom is not None:
-        out = custom if custom.name.lower() == "inference_results" else (custom / "inference_results")
+        out = (
+            custom
+            if custom.name.lower() in ("duck_inference_results", "inference_results")
+            else (custom / "duck_inference_results")
+        )
         try:
             out.mkdir(parents=True, exist_ok=True)
             return out
         except Exception:
             pass
-    out = get_desktop_dir() / "inference_results"
+    out = get_desktop_dir() / "duck_inference_results"
     out.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -147,6 +154,30 @@ def get_ml_output_dir() -> Path:
     out = get_inference_results_base_dir() / today_str
     out.mkdir(parents=True, exist_ok=True)
     return out
+
+
+def build_inference_session_dir(video_name: str | None = None, session_id: str | None = None) -> Path:
+    """Create a neat per-run session directory: <base>/<YYYY-MM-DD>/<video_name>_<HH-MM-SS>/."""
+    date_dir = get_ml_output_dir()
+    time_tag = datetime.now().strftime("%H-%M-%S")
+
+    raw_stem = Path(video_name).stem if video_name else ""
+    safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_stem).strip(" ._")
+    if safe_stem:
+        folder_base = f"{safe_stem}_{time_tag}"
+    elif session_id:
+        safe_sid = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(session_id)).strip(" ._")
+        folder_base = f"session_{time_tag}_{safe_sid[:8]}" if safe_sid else f"session_{time_tag}"
+    else:
+        folder_base = f"session_{time_tag}"
+
+    candidate = date_dir / folder_base
+    suffix = 1
+    while candidate.exists():
+        candidate = date_dir / f"{folder_base}_{suffix}"
+        suffix += 1
+    candidate.mkdir(parents=True, exist_ok=True)
+    return candidate
 
 
 def get_ml_session_config_dir() -> Path:

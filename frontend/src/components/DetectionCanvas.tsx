@@ -30,6 +30,7 @@ interface DetectionCanvasProps {
   feedMode: 'raw' | 'inference';
   onFeedModeChange: (mode: 'raw' | 'inference') => void;
   isRunning: boolean;
+  isPaused?: boolean;
   isStarting?: boolean;
   onToggleRunning?: () => void;
   onStopInference?: () => void;
@@ -79,6 +80,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   feedMode,
   onFeedModeChange,
   isRunning,
+  isPaused = false,
   isStarting,
   onToggleRunning,
   onStopInference,
@@ -161,7 +163,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
 
   const hasDetections = Boolean(
     ducks.length > 0 ||
-    (backendStats?.ducks && backendStats.ducks.length > 0) ||
+    (backendStats?.toys && backendStats.toys.length > 0) ||
+    (backendStats?.detections && backendStats.detections.length > 0) ||
     ((backendStats?.excess_count || 0) > 0)
   );
 
@@ -202,6 +205,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
   const isHandPresent =
     backendStats?.status === 'HAND' ||
     backendStats?.hand_detected === true ||
+    backendStats?.paused === true ||
     anomalyStatus?.message?.includes('HAND') ||
     ducks.some((d) => d.species === 'Hand' || d.handDetected === true || d.statusEvent === 'hand_present');
 
@@ -233,10 +237,15 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
     }
   }, [backendStats?.status, isRunning]);
 
-  // When window is un-minimized or focused, immediately refresh stream URL to display latest frame
+  const showingFrozenInferenceRef = useRef(false);
+  showingFrozenInferenceRef.current = Boolean(
+    feedMode === 'inference' && isRunning && (isCameraSource ? lastCameraFrame : lastVideoFrame)
+  );
+
+  // When window is un-minimized or focused, immediately refresh MJPEG URL unless displaying frozen/WS inference frame
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && !showingFrozenInferenceRef.current) {
         setStreamCacheBuster(Date.now());
       }
     };
@@ -397,7 +406,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
         <div className="absolute inset-0 flex items-center justify-center pointer-events-auto bg-black">
           <div className="relative shrink-0" style={fittedRect} onClick={handleCanvasClick}>
             {/* BACKDROP: Cached or stopped frame rendered until live WS frames arrive so there is never a black flash or double decode */}
-            {effectiveBackdrop && (!isRunning || streamError || !(isCameraSource ? lastCameraFrame : lastVideoFrame)) && (
+            {effectiveBackdrop && !isPaused && (!isRunning || streamError || !(isCameraSource ? lastCameraFrame : lastVideoFrame)) && (
               <img
                 src={effectiveBackdrop}
                 className="absolute inset-0 z-0 h-full w-full pointer-events-none rounded bg-black object-contain"
@@ -418,7 +427,6 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
               <img
                 ref={cameraImgRef}
                 crossOrigin="anonymous"
-                decoding="sync"
                 src={
                   hasCameraRecording
                     ? (isRunning
@@ -446,8 +454,8 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
                   }
                   setStreamError(false);
                   setIsFirstFrameLoaded((prev) => (!prev ? true : prev));
-                  // Avoid synchronous 1080p canvas toDataURL encoding on every live MJPEG frame
-                  if (!isRunning && (!isCameraSource || hasCameraRecording || !lastCameraFrame)) {
+                  // Avoid synchronous 1080p canvas toDataURL encoding on live MJPEG frames, paused frames, or data URLs
+                  if (!isRunning && !isPaused && (!isCameraSource || hasCameraRecording || !lastCameraFrame) && !tgt.src.startsWith('data:')) {
                     captureFrame();
                   }
                 }}
@@ -512,6 +520,7 @@ export const DetectionCanvas: React.FC<DetectionCanvasProps> = ({
       {!isOverlayShowing && (
         <TopToolbar
           isRunning={isRunning}
+          isPaused={isPaused}
           hasActiveVideo={hasActiveVideo}
           feedMode={feedMode}
           onFeedModeChange={onFeedModeChange}

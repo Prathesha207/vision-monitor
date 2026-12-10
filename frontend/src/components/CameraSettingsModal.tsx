@@ -525,7 +525,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                       disabled={isRecording}
                       value={localConfig.recordingVideoPath || ''}
                       onChange={(e) => setLocalConfig({ ...localConfig, recordingVideoPath: e.target.value })}
-                      placeholder="Default: Desktop/recordings & Desktop/inference_results"
+                      placeholder="Default: Desktop/duck_recordings & Desktop/duck_inference_results"
                       className="flex-1 min-w-0 h-8 px-2.5 rounded-lg text-[11px] font-mono bg-[var(--bg-card)] border border-[var(--border-color)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-pond)] disabled:opacity-50"
                     />
                     {localConfig.recordingVideoPath && (
@@ -555,7 +555,7 @@ export const CameraSettingsModal: React.FC<CameraSettingsModalProps> = ({
                   </div>
                   {localConfig.recordingVideoPath?.trim() && (
                     <div className="text-[9px] font-mono text-[var(--accent-pond)] truncate px-0.5">
-                      Saves to: {localConfig.recordingVideoPath.trim()}/recordings &amp; .../inference_results
+                      Saves to: {localConfig.recordingVideoPath.trim()}/duck_recordings &amp; .../duck_inference_results
                     </div>
                   )}
                 </div>
